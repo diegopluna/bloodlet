@@ -1,0 +1,84 @@
+/// Deletes chosen items for good, checking each one again right before it goes.
+namespace bloodlet
+
+/// Whether the folder at the item's path is still the very folder the scan saw.
+fn same_folder(it: Item) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(it.path)?
+        st.kind is std.sys.FileKind.Dir && st.dev == it.dev && st.inode == it.ino && std.sys.Fs.resolve(it.path)? == it.path
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn erase(path: str) -> Ran needs { std.sys.Process } {
+    if std.os.linux() { run_long(["rm", "-rf", "--one-file-system", "--", path.clone()]) } else { run_long(["/bin/rm", "-rfx", "--", path.clone()]) }
+}
+
+/// Deletes a folder and everything in it. Links inside are removed and never followed, and other disks are left alone.
+/// Returns why something is left, or an empty string.
+fn wipe(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let r = erase(path)
+    if !there(path) { return "" }
+    // Go keeps its downloads in read-only folders, which stops a plain delete.
+    let stay = if std.os.linux() { [path.clone(), "-xdev"] } else { ["-x", path.clone()] }
+    let _ = run_long(["find", stay[0].clone(), stay[1].clone(), "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", "+"])
+    r = erase(path)
+    if !there(path) { return "" }
+    let why = r.err.trim()
+    if why == "" { "Couldn't delete all of it" } else { "Couldn't delete all of it: ${why.lines()[0]}" }
+}
+
+/// Deletes one item for good. Returns why not, or an empty string.
+pub fn remove_one(it: Item, home: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if it.path.len() < 2 || (home != "" && under(home, it.path)) { return "It holds your home folder" }
+    if !same_folder(it) { return "It changed since the scan" }
+    let now = it.clone()
+    check(mut now, busy_folders())
+    if now.dropped { return "Git no longer ignores it" }
+    if now.lock != "" { return now.lock.clone() }
+    if !(it.kind is .Worktree) { return wipe(it.path) }
+    // Git looks for unsaved work once more before it deletes anything. The branch stays.
+    let g = run_long(["git", "--git-dir=${common_dir(it.gitdir)}", "worktree", "remove", "--", it.path.clone()])
+    if !there(it.path) { return "" }
+    // Still on git's list means git refused. Off it means git started and something got in its way.
+    if there(it.gitdir) { return if g.err.trim() == "" { "Git wouldn't remove it" } else { g.err.trim() } }
+    wipe(it.path)
+}
+
+/// Deletes the items at `picks`, outermost first, so what sits inside a removed folder isn't tried again.
+pub fn Engine.remove(e: Engine, picks: Vec<u64>) needs { std.sys.Process, std.sys.Fs } {
+    let order = picks.clone()
+    let lens: Vec<u64> = e.board.with { mut b =>
+        let l: Vec<u64> = []
+        for it in b.items { l.push(it.path.len()) }
+        l
+    }
+    order.sort_by(|x, y| if lens[x] < lens[y] { .Less } else if lens[x] > lens[y] { .Greater } else { .Equal })
+    e.board.with { mut b =>
+        b.phase = .Removing
+        b.done = 0
+        b.todo = order.len()
+        b.log.clear()
+    }
+    for ix in order {
+        if e.stop.load(std.sync.Ordering.Relaxed) != 0 { break }
+        let it = e.board.with { mut b =>
+            b.at = b.items[ix].path.clone()
+            copy_item(b.items[ix])
+        }
+        if it.removed { e.board.with { mut b => b.done += 1 }; continue }
+        let why = remove_one(it, e.home)
+        let ok = why == ""
+        e.board.with { mut b =>
+            let bytes = totals(b.items)[ix]
+            if ok {
+                for i in 0..b.items.len() { if i == ix || is_inside(b.items, i, ix) { b.items[i].removed = true } }
+            } else { b.items[ix].lock = why.clone() }
+            b.log.push(Outcome { path: it.path.clone(), ok, why: why.clone(), bytes: if ok { bytes } else { 0 } })
+            b.done += 1
+        }
+    }
+    e.board.with { mut b =>
+        b.phase = .Idle
+        b.at = ""
+    }
+}

@@ -1,0 +1,106 @@
+# Bloodlet
+
+Finds the disk space your projects no longer need and deletes it when you say so. For macOS and Linux, written in
+[Blood](https://blood-lang.org).
+
+![Bloodlet showing worktrees, dependencies, build output and caches as living flesh](docs/bloodlet.jpg)
+
+**Deleting is permanent.** Nothing goes to the Trash, and there is no undo.
+
+## Install
+
+Download the file for your computer from [Releases](https://github.com/diegopluna/bloodlet/releases), then:
+
+```
+tar -xzf bloodlet-*.tar.gz
+xattr -dr com.apple.quarantine bloodlet-*/    # macOS only: the builds aren't signed
+cd bloodlet-*/
+./bloodlet                 # scan your home folder
+./bloodlet ~/code          # scan one folder
+./bloodlet list ~/code     # print what it finds, change nothing
+```
+
+- **macOS**: Apple silicon, macOS 15 or newer.
+- **Linux**: x86-64 or arm64, with glibc 2.38 or newer (Ubuntu 24.04, Debian 13). It needs git, a Vulkan driver and the usual
+  desktop libraries (Wayland, XCB, xkbcommon, Fontconfig, FreeType, HarfBuzz). Some Wayland desktops, GNOME among them,
+  show it without a title bar. Start it with `WAYLAND_DISPLAY= ./bloodlet` to get one.
+
+Keep the `art` folder beside the program, and `lib` too on Linux. Without `art` it still works, with plain blocks.
+
+## The window
+
+Each block is something you can remove, sized by the space it takes. Worktrees are muscle, dependencies are fat, build
+output is gut and caches are rot. Picking a block drowns it in blood. Scabs are locked, with their eyes sewn shut.
+
+All worktrees share one block. Click it to see each worktree, and click a worktree to see its dependencies and build
+output, which you can pick on their own. Picking "Checked-out files" picks the whole worktree. Esc goes back up.
+"Select all but worktrees" never picks a worktree or anything inside one.
+
+The flesh is alive: a heartbeat spreads through it, faster the more you pick, and each kind moves in its own way. The
+pointer is a torch, and the eyes follow it. It rests when another window is in front or after a minute alone. Everything
+holds still when macOS is set to reduce motion; Linux doesn't pass that setting on.
+
+The flesh, eyes and blood are 3D models, path-traced in Blender Cycles by the scripts in `render`. Each kind of flesh is
+rendered dry and full of blood, along with its height and slope. Blood then puts every frame together live:
+
+- `art.blood` loads the pictures
+- `flesh.blood` lights them with the torch and fills them with blood, deepest folds first
+- `pulse.blood` makes it beat, squirm and breathe
+- `eye.blood` picks the right eyeball and lids for each eye
+
+To render them again, use Python 3.11 with `bpy`, `numpy`, `scipy`, `scikit-image` and `pillow`, then run `render/all.sh`.
+
+## What it finds
+
+- **Worktrees**: every git worktree, wherever it lives.
+- **Dependencies**: `node_modules`, Python environments, CocoaPods, Composer and Elixir packages.
+- **Build output**: Rust `target`, `.next`, `dist`, Gradle, Swift, Zig, .NET and similar.
+- **Caches**: npm, pnpm, Yarn, Bun, Cargo, Go, uv, pip, Homebrew, Playwright, Xcode and similar.
+
+A folder needs more than the right name. `target` needs a `Cargo.toml` or `pom.xml` beside it, and names such as `dist`
+or `build` are only listed when git ignores them. The rules are in `rules.blood`.
+
+## What it won't remove
+
+Nothing is selected when it opens, and a confirmation lists every folder before anything goes. These are locked:
+
+- worktrees with uncommitted changes or new files, or commits that aren't on any branch or tag
+- worktrees that are locked, in the middle of a merge or rebase, or have submodules
+- anything with another git repository inside, except in caches that normally hold them
+- anything a program is working in
+- dependencies and build output that git tracks
+- anything git or the system couldn't check
+
+Each item is checked again right before it goes.
+
+## Good to know
+
+- Space comes back at once, except what snapshots still hold. macOS lets go of Time Machine's local ones by itself.
+- Removing a worktree also takes it off git's list. Its branch and commits stay, so `git worktree add` brings the code back.
+- Files that git ignores exist only on disk. When a worktree has some that you can't rebuild, such as `.env`, its row says
+  "Loses .env" before you pick it.
+- If part of a folder can't be deleted, the window says so, and what is left stays where it was.
+- "In use" means a program has its working folder inside. A program that only has a file open there isn't noticed.
+- Files linked from several places only count when every link would go. macOS file clones can't be told apart, so the
+  space you get back can be less than shown.
+- `~/Library` is skipped apart from known caches. Music, Movies, Videos, Pictures, apps and other disks are skipped too.
+- Items under 1 MB are left out, except worktrees.
+
+## Building
+
+With Blood 0.0.19:
+
+```
+blood pkg fetch
+blood build bloodlet.main -o bloodlet
+```
+
+On Linux, run `tools/setup-linux.sh` first (Ubuntu 24.04 or newer) and set `BLOOD_CC=$PWD/tools/clang-linux`. That wrapper
+works around [a Blood bug](https://github.com/anomalyco/blood/issues/229).
+
+`blood test` includes a run against real git repositories in a temporary folder, where it deletes for real.
+
+## Releasing
+
+Set the version in `package.blood`, then push a tag that matches it, such as `v0.1.0`. GitHub tests and packs all three
+builds and publishes them, unsigned.

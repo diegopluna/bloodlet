@@ -1,0 +1,306 @@
+namespace bloodlet
+
+fn item(kind: Kind, path: str, own: u64, parent: u32) -> Item {
+    Item { kind, what: "thing", back: "again", ask_git: false, path: path.clone(), dev: 1, ino: 1, parent, own, checked: true, newest: 1000 }
+}
+
+fn again() -> Vec<Item> {
+    let out: Vec<Item> = []
+    out.push(item(.Worktree, "/h/wt/a", 2000000, 0))
+    out.push(item(.Deps, "/h/wt/a/node_modules", 30000000, 1))
+    out.push(item(.Build, "/h/b/dist", 5000000, 0))
+    out.push(item(.Cache, "/h/.npm/_cacache", 9000000, 0))
+    out.push(item(.Build, "/h/c/dist", 10, 0))
+    out[3].lock = "Open in npm"
+    out
+}
+
+fn sample() -> App {
+    let b = Board { phase: .Idle, items: again() }
+    let a = App { vw: 1000.0, vh: 800.0, home: "/h", root: "~" }
+    a.pull(b, 1000)
+    a
+}
+
+test "nothing starts selected and small things are left out" {
+    let a = sample()
+    assert a.rows.len() == 4
+    assert a.picked() == 0
+    assert a.rows[0].size == 32000000
+}
+
+test "a nested folder counts once" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Toggle(0), mut c)
+    a.on(Msg.Toggle(1), mut c)
+    a.on(Msg.Toggle(2), mut c)
+    assert a.picked_bytes() == 37000000
+    a.on(Msg.Toggle(1), mut c)
+    assert a.covered(1)
+    assert a.picked_bytes() == 37000000
+}
+
+test "a locked item can't be selected by any route" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Toggle(3), mut c)
+    a.on(Msg.Press(4), mut c)
+    a.on(Msg.All, mut c)
+    a.on(Msg.Tab(4), mut c)
+    a.on(Msg.All, mut c)
+    assert !a.sel[3]
+    assert a.picked() == 1
+}
+
+fn cell(a: App, id: u64) -> Cell {
+    for x in a.cells { if x.id == id { return x.clone() } }
+    let none = ui.Rect.zero()
+    Cell { id: 0, kind: .Cache, title: "", bytes: 0, picked: 0, locked: false, opens: false, goal: none, at: none }
+}
+
+test "worktrees share one block, and selecting everything leaves them out" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    assert a.cells.len() == 3
+    assert cell(a, GROUP).bytes == 32000000
+    a.on(Msg.All, mut c)
+    assert !a.sel[0] && !a.sel[1] && a.sel[2]
+    assert cell(a, GROUP).picked == 0
+}
+
+test "clicking goes into the worktrees, then into one, and back out" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Press(GROUP), mut c)
+    assert a.tab == 1 && a.cells.len() == 1
+    assert cell(a, 1).bytes == 32000000
+    a.on(Msg.Press(1), mut c)
+    assert a.open == 1 && a.picked() == 0 && a.cells.len() == 2
+    assert cell(a, 1).bytes == 2000000 && cell(a, 2).bytes == 30000000
+    a.on(Msg.Press(2), mut c)
+    assert a.sel[1] && !a.sel[0]
+    a.on(Msg.Back, mut c)
+    assert a.open == 0 && a.tab == 1
+    assert cell(a, 1).picked == 30000000 && cell(a, 1).bytes == 32000000
+    a.on(Msg.Back, mut c)
+    assert a.tab == 0 && cell(a, GROUP).picked == 30000000
+}
+
+test "removing a worktree from the main view bursts the shared block once" {
+    let a = sample()
+    let b = Board { phase: .Idle }
+    b.items.push(item(.Worktree, "/h/wt/a", 2000000, 0))
+    b.items[0].removed = true
+    b.items.push(item(.Worktree, "/h/wt/b", 7000000, 0))
+    a.glide(0.05)
+    a.pull(b, 1000)
+    let n = a.drops.len()
+    assert n > 0
+    a.pull(b, 1000)
+    assert a.drops.len() == n
+}
+
+test "picking a worktree's own files picks all of it" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Inside(0), mut c)
+    a.on(Msg.Press(1), mut c)
+    assert a.sel[0] && a.covered(1)
+    assert cell(a, 2).picked == 30000000
+    a.on(Msg.Back, mut c)
+    assert cell(a, 1).picked == 32000000
+}
+
+test "a removed worktree closes and its picture comes to rest" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Inside(0), mut c)
+    let b = Board { phase: .Idle }
+    b.items.push(item(.Worktree, "/h/wt/a", 2000000, 0))
+    b.items[0].removed = true
+    b.items.push(item(.Build, "/h/b/dist", 5000000, 0))
+    for i in 0..60u64 { a.glide(0.016) }
+    a.pull(b, 1000)
+    assert a.open == 0
+    assert !a.drops.is_empty()
+    for i in 0..400u64 { a.glide(0.016) }
+    assert !a.moving && a.drops.is_empty()
+}
+
+test "nothing is sent for removal without the confirmation" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Confirm, mut c)
+    a.on(Msg.Ask, mut c)
+    assert !a.ask
+    a.on(Msg.Toggle(2), mut c)
+    a.on(Msg.Confirm, mut c)
+    assert a.send.is_empty()
+    a.on(Msg.Ask, mut c)
+    a.on(Msg.Cancel, mut c)
+    a.on(Msg.Confirm, mut c)
+    assert a.send.is_empty()
+    a.on(Msg.Ask, mut c)
+    a.on(Msg.Confirm, mut c)
+    assert a.send.len() == 1
+    if a.send[0] is .Remove { picks } { assert picks.len() == 1 && picks[0] == 2 } else { assert false }
+    a.on(Msg.Confirm, mut c)
+    assert a.send.len() == 1
+}
+
+test "treemap fills its area in proportion" {
+    let r = treemap([60, 30, 9, 1], ui.Rect.new(0.0, 0.0, 200.0, 100.0))
+    let sum: f32 = 0.0
+    for x in r {
+        sum += x.w * x.h
+        assert x.x >= -0.01 && x.y >= -0.01 && x.right() <= 200.01 && x.bottom() <= 100.01
+    }
+    assert (sum - 20000.0).abs() < 1.0
+    assert (r[0].w * r[0].h - 12000.0).abs() < 1.0
+    assert treemap([], ui.Rect.new(0.0, 0.0, 1.0, 1.0)).len() == 0
+    assert treemap([5, 0, 0], ui.Rect.new(0.0, 0.0, 9.0, 9.0)).len() == 3
+}
+
+test "linked files only count when every link goes" {
+    let b = Board {}
+    b.items.push(item(.Build, "/a", 0, 0))
+    b.links.push(Link { owner: 1, nlink: 2, dev: 1, ino: 7, bytes: 100 })
+    b.links.push(Link { owner: 1, nlink: 2, dev: 1, ino: 7, bytes: 100 })
+    b.links.push(Link { owner: 1, nlink: 3, dev: 1, ino: 8, bytes: 50 })
+    settle_links(mut b)
+    assert b.items[0].own == 100
+    assert b.items[0].shared == 50
+}
+
+test "reading git status" {
+    let s = parse_status("# branch.oid abc\n# branch.head feat\n# branch.upstream origin/feat\n# branch.ab +2 -1\n1 .M N... a\n? b\n")
+    assert s.head == "abc" && s.branch == "feat" && s.upstream && s.ahead == 2 && s.changes == 2
+    assert parse_status("").head == ""
+}
+
+test "words for sizes and ages" {
+    assert size_text(999) == "999 B"
+    assert size_text(1500000000) == "1.5 GB"
+    assert size_text(123456789012) == "123 GB"
+    assert count_text(3154366) == "3,154,366"
+    assert count_text(1005) == "1,005"
+    assert age_text(0, 100) == ""
+    assert age_text(1000, 1000 + 86400 * 20) == "2 weeks ago"
+    assert tilde("/h/x", "/h") == "~/x"
+    assert tilde("/hx", "/h") == "/hx"
+}
+
+test "eyes stay inside their block and off its label" {
+    for i in 0..40u32 {
+        let w = 70.0 + chance(i, 1, 4) * 900.0
+        let h = 60.0 + chance(i, 2, 4) * 260.0
+        for e in sockets(w, h, i) {
+            assert e.0 - e.2 * 1.5 >= 0.0 && e.0 + e.2 * 1.5 <= w
+            assert e.1 - e.2 >= 0.0 && e.1 + e.2 <= h
+            assert !(e.0 < 100.0 && e.1 < 40.0)
+        }
+    }
+}
+
+test "only the torch, the blood and the layout redraw the flesh" {
+    let a = sample()
+    a.awake = false
+    let c = ui.Cmds.new<Msg>()
+    for i in 0..400u64 { a.glide(0.016) }
+    let before = a.scene(2.0).flesh_key(10, 10)
+    a.wink()
+    a.glide(0.016)
+    assert a.moving && a.scene(2.0).flesh_key(10, 10) == before
+    a.on(Msg.Gaze(500.0, 60.0), mut c)
+    a.glide(0.016)
+    assert a.torch > 0.0 && a.lamp.x == 500.0
+    assert a.scene(2.0).flesh_key(10, 10) != before
+    for i in 0..400u64 { a.glide(0.016) }
+    let lit = a.scene(2.0).flesh_key(10, 10)
+    a.on(Msg.Toggle(2), mut c)
+    a.glide(0.016)
+    assert !a.drops.is_empty()
+    assert a.scene(2.0).flesh_key(10, 10) != lit
+}
+
+test "the torch goes to the block of the row under the pointer, and off when there is none" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    for i in 0..400u64 { a.glide(0.016) }
+    a.on(Msg.Hover(a.cells[0].id), mut c)
+    for i in 0..400u64 { a.glide(0.016) }
+    let r = a.cells[0].at
+    assert a.torch == 1.0 && r.contains(a.lamp.x, a.lamp.y)
+    a.on(Msg.Hover(0), mut c)
+    for i in 0..400u64 { a.glide(0.016) }
+    assert a.torch == 0.0 && !a.moving
+}
+
+test "runs keep out of the text, and never lose their neck and bead" {
+    let all: Vec<Drip> = [Drip { x: 100.0, r: 4.0, len: 120.0 }, Drip { x: 400.0, r: 2.0, len: 60.0 }, Drip { x: 1500.0, r: 3.0, len: 90.0 }]
+    let got = lengths(all, 2000.0, 1.0, [(0.0, 200.0, 50.0)])
+    assert got.len() == 4 && got[3].x == 1900.0
+    assert got[0].len == 46.0 && got[1].len == 60.0
+    // The tip of a run stays the tip however far it is stretched.
+    for len in [30.0f32, 46.0, 120.0, 200.0] { assert (drawn_out(len, all[0], len) - 120.0).abs() < 0.01 }
+    assert lengths([], 500.0, 1.0, []).is_empty()
+}
+
+test "a calm window never moves on its own" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.calm = true
+    a.on(Msg.Toggle(2), mut c)
+    a.wink()
+    a.glide(0.016)
+    assert !a.moving && a.drops.is_empty() && a.blink == 0.0
+}
+
+test "blocks stay drowned until they go, and what was kept drains" {
+    let a = sample()
+    let c = ui.Cmds.new<Msg>()
+    a.on(Msg.Toggle(2), mut c)
+    a.on(Msg.Ask, mut c)
+    a.on(Msg.Confirm, mut c)
+    assert a.picked() == 0
+    for x in a.wanted() { if x.id == 3 { assert x.picked == x.bytes } }
+    a.pull(Board { phase: .Removing, items: again() }, 1000)
+    for x in a.wanted() { if x.id == 3 { assert x.picked == x.bytes } }
+    a.pull(Board { phase: .Idle, items: again() }, 1000)
+    for x in a.wanted() { assert x.picked == 0 }
+}
+
+test "the flesh lives while the window is in front, and rests behind others" {
+    let a = sample()
+    for i in 0..400u64 { a.glide(0.016) }
+    assert a.life == 1.0 && !a.moving
+    let one = a.scene(2.0).flesh_key(10, 10)
+    a.glide(0.03)
+    assert a.scene(2.0).flesh_key(10, 10) != one
+    a.awake = false
+    for i in 0..400u64 { a.glide(0.016) }
+    let two = a.scene(2.0).flesh_key(10, 10)
+    a.glide(0.03)
+    assert a.life == 0.0 && a.scene(2.0).flesh_key(10, 10) == two
+}
+
+test "a lump swells outwards, and a heart beats twice then rests" {
+    let a = sample()
+    for i in 0..400u64 { a.glide(0.016) }
+    let s = a.scene(2.0)
+    s.heart = 5.14 + ((s.heart_x - 100.0) * (s.heart_x - 100.0) + (s.heart_y - 100.0) * (s.heart_y - 100.0)).sqrt() * 0.00045
+    let right = stir(4, 0.0, s, Lean { x: 0.5, y: 0.0 }, 200.0, 200.0)
+    let left = stir(4, 0.0, s, Lean { x: -0.5, y: 0.0 }, 200.0, 200.0)
+    assert right.x > 1.0 && left.x < -1.0 && right.flush > 0.2
+    s.life = 0.0
+    assert stir(2, 0.0, s, Lean { x: 0.5, y: 0.5 }, 200.0, 200.0).x == 0.0
+    assert thump(3.14) > 0.9 && thump(3.40) > 0.5 && thump(3.27) < thump(3.14) && thump(3.95) < 0.1
+}
+
+test "pictures turn into plain RGBA for Linux" {
+    let dots: [u8; 12] = [1, 2, 3, 255, 10, 20, 40, 128, 9, 9, 9, 0]
+    to_straight(mut dots, lifts())
+    assert dots[0] == 3 && dots[1] == 2 && dots[2] == 1 && dots[3] == 255
+    assert dots[4] == 55 && dots[5] == 27 && dots[6] == 14 && dots[7] == 128
+}

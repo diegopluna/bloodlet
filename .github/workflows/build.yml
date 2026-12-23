@@ -1,0 +1,83 @@
+# Tests and packs every push. A tag such as v0.1.0 also publishes a release. Nothing is signed.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  BLOOD_VERSION: 0.0.19
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15 }
+          - { name: linux-x86_64, runner: ubuntu-24.04 }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches package.blood
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          tools/setup-linux.sh
+          echo "BLOOD_CC=$PWD/tools/clang-linux" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
+      - run: blood test
+      - run: blood build bloodlet.main -o bloodlet
+      - name: Pack
+        run: tools/package.sh
+      - name: Try the packed program
+        run: |
+          dir=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$dir"
+          cd "$dir"/bloodlet-*
+          ./bloodlet list "$GITHUB_WORKSPACE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* --verify-tag --generate-notes --notes-file ../tools/release-notes.md

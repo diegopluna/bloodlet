@@ -1,0 +1,99 @@
+/// Runs the real scan, checks and removal against real git repositories in a temporary folder.
+namespace bloodlet
+
+fn sh(dir: str, script: str) needs { std.sys.Process, std.test.Asserts } {
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-ec")
+    std.sys.arg(mut c, "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com; ${script}")
+    c.cwd = dir.clone()
+    let r = std.sys.run_bytes(c, 100000) ?? std.sys.BytesOutput { status: .Code { code: 99 }, stdout: [] }
+    assert r.status == std.sys.Exit.Code { code: 0 }
+}
+
+fn find(items: [Item], tail: str) -> u64 {
+    for i in 0..items.len() { if items[i].path.ends_with(tail) { return i } }
+    99999
+}
+
+const TREE: str = "
+mkdir home outside; echo keep > outside/keep; cd home
+git init -q -b main app; cd app
+echo '{}' > package.json; printf 'node_modules/\\ndist/\\nhidden/\\n.env\\n*.db\\n' > .gitignore; git add -A; git commit -qm one
+mkdir node_modules dist; echo x > node_modules/x; echo x > dist/x
+for w in clean dirty extra; do git worktree add -q ../$$w -b $$w; done
+echo hi >> ../dirty/package.json; echo hi > ../extra/new
+git worktree add -q ../locked -b locked; git worktree lock ../locked
+git worktree add -q --detach ../lost; (cd ../lost; echo z > z; git add z; git commit -qm lost)
+git worktree add -q --detach ../safe
+git worktree add -q ../holder -b holder; mkdir ../holder/hidden; git init -q ../holder/hidden/repo
+cp -R ../clean ../copied
+echo s > ../clean/.env; echo s > ../clean/my.db
+# Links out of a folder, a read-only folder and an odd name.
+ln -s ../../../outside node_modules/link; ln ../../outside/keep node_modules/hard; mkdir node_modules/ro; echo x > node_modules/ro/x; chmod 555 node_modules/ro; echo x > 'node_modules/-rf *'
+cd ..; git init -q -b main kept; cd kept; echo '{}' > package.json; mkdir node_modules dist; echo x > node_modules/x; echo x > dist/x; git add package.json node_modules; git commit -qm x
+"
+
+fn run_all(base: str, e: Engine) needs { std.sys.Fs, std.sys.Process, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    sh(base, TREE)
+    e.scan()?
+    let items: Vec<Item> = e.board.with { mut b => b.items.clone() }
+    let busy: Option<Vec<Busy>> = .Some([])
+    for i in 0..items.len() { check(mut items[i], busy) }
+
+    assert items[find(items, "home/clean")].lock == ""
+    assert items[find(items, "home/clean")].note == "Loses .env and 1 more, branch not pushed"
+    assert items[find(items, "home/safe")].lock == ""
+    assert items[find(items, "home/dirty")].lock == "1 uncommitted change"
+    assert items[find(items, "home/extra")].lock == "1 uncommitted change"
+    assert items[find(items, "home/locked")].lock == "Locked with git worktree lock"
+    assert items[find(items, "home/lost")].lock == "Commits that aren't on any branch"
+    assert items[find(items, "home/holder")].lock == "Another git repository is inside"
+    assert items[find(items, "home/copied")].lock == "Git has this worktree at another place"
+    assert items[find(items, "app/node_modules")].lock == ""
+    assert !items[find(items, "app/dist")].dropped
+    assert items[find(items, "kept/node_modules")].lock == "Git tracks files in here"
+    assert items[find(items, "kept/dist")].dropped
+
+    // Not knowing what is running counts as a no, and so does something running inside.
+    let c = items[find(items, "home/clean")].clone()
+    check(mut c, .None)
+    assert c.lock != ""
+    check(mut c, .Some([Busy { name: "node", cwd: "${c.path}/src" }]))
+    assert c.lock == "Open in node"
+    check(mut c, .Some([Busy { name: "node", cwd: "${c.path}-other" }]))
+    assert c.lock == ""
+
+    for tail in ["home/dirty", "home/extra", "home/locked", "home/lost", "home/holder", "home/copied", "kept/node_modules", "kept/dist"] {
+        let it = items[find(items, tail)].clone()
+        assert remove_one(it, "/nowhere") != ""
+        assert std.sys.Fs.exists(it.path)?
+    }
+
+    // Swapped for another folder since the scan.
+    sh("${base}/home", "mv safe moved; mkdir safe")
+    assert remove_one(items[find(items, "home/safe")], "/nowhere") == "It changed since the scan"
+    assert std.sys.Fs.exists("${base}/home/safe")?
+
+    assert remove_one(items[find(items, "home/clean")], "/nowhere") == ""
+    assert !std.sys.Fs.exists("${base}/home/clean")?
+    // Nothing outside a deleted folder is touched, even through links.
+    assert remove_one(items[find(items, "app/node_modules")], "/nowhere") == ""
+    assert !std.sys.Fs.exists("${base}/home/app/node_modules")?
+    sh(base, "test \"$(cat outside/keep)\" = keep; test ! -e home/app/node_modules")
+    assert remove_one(items[find(items, "app/dist")], "${base}/home/app/dist/me") == "It holds your home folder"
+    assert std.sys.Fs.exists("${base}/home/app/dist")?
+    // The branch is still there, git forgot only this worktree, and it can be added again.
+    sh("${base}/home/app", "git rev-parse -q --verify clean; ! git worktree list | grep -q '/clean '; git worktree list | grep -q '/dirty '; git worktree add -q ../clean clean")
+}
+
+test "only safe things can go, and git agrees afterwards" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodlet")?
+        let base = std.sys.Fs.resolve(tmp.path()) ?? ""
+        let e = Engine.new("", "${base}/home", 4)
+        let ok = try { run_all(base, e)?; true } catch { std.sys.IoError { .. } => false }
+        Engine.close(move e)
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

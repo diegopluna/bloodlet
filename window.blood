@@ -1,0 +1,215 @@
+/// The window, and the thread that scans, checks and removes behind it.
+namespace bloodlet
+
+fn scan_and_check(e: Engine) needs { std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let bad = try { e.scan()?; "" } catch { std.sys.IoError { .. } => "Couldn't read ${e.root}" }
+    if bad == "" { e.check_all() }
+    e.board.with { mut b =>
+        b.phase = .Idle
+        b.error = bad.clone()
+    }
+}
+
+fn worker(e: Engine, jobs: std.sync.Channel<Cmd>) needs { std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    scan_and_check(e)
+    loop {
+        let c = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }
+        if e.stop.load(std.sync.Ordering.Relaxed) != 0 { return }
+        match c {
+            .Rescan => scan_and_check(e)
+            .Remove { picks } => e.remove(picks)
+            .Open { args } => { let _ = run_tool(args, 1000) }
+        }
+    }
+}
+
+/// Copies the shared state into the window's own. Returns whether there was anything new.
+fn refresh(e: Engine, mut app: App) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    e.board.with { mut b => app.pull(b, now) }
+}
+
+/// Pixels for one picture, kept between frames.
+struct Canvas { w: u64 = 0, h: u64 = 0, dots: Vec<u8> = [] }
+
+/// Makes room for `w` by `h` pixels. Returns whether the size changed.
+fn Canvas.fit(mut c: Canvas, w: f32, h: f32) -> bool {
+    let nw = std.num.max(w.round().to_u64(), 1)
+    let nh = std.num.max(h.round().to_u64(), 1)
+    if c.w == nw && c.h == nh { return false }
+    c.w = nw
+    c.h = nh
+    c.dots = Vec.filled<u8>(nw * nh * 4, 0)
+    true
+}
+
+/// The window's picture of the number. Linux has no live textures, so an ordinary picture is replaced each time.
+fn picture(slot: u32) -> ui.ImageId {
+    if std.os.linux() { ui.ImageId { raw: slot } } else { ui.ImageId.external(ui.ExternalSlot { raw: slot }) }
+}
+
+/// Shows premultiplied BGRA pixels as the picture of the number.
+fn post(mut sh: ui.Window, slot: u32, dots: Vec<u8>, w: u64, h: u64) needs { ui.WindowHost, std.tasks.Tasks } {
+    if !std.os.linux() {
+        let _ = sh.upload_external(ui.ExternalSlot { raw: slot }, dots.view_of(), w, h, ui.PixelOrder.Bgra8)
+        return
+    }
+    let plain = dots.clone()
+    let lift = lifts()
+    std.tasks.par_for_chunks_mut<u8>(mut plain, w * 4 * 16, |_band: u64, mut part: [u8]| -> () { to_straight(mut part, lift) })
+    let _ = sh.replace_image(picture(slot), plain.view_of(), w, h)
+}
+
+/// How much brighter a colour must be, by how solid it is, to come out right when the screen fades it in linear light.
+fn lifts() -> Vec<f32> {
+    let out: Vec<f32> = [1.0]
+    for a in 1..256u64 { out.push((255.0 / a.to_f32()).pow(1.0 / 2.2)) }
+    out
+}
+
+/// Turns premultiplied BGRA into plain RGBA in place, looking the same as it does on macOS.
+fn to_straight(mut part: [u8], lift: [f32]) {
+    let i: u64 = 0
+    while i + 3 < part.len {
+        let b = part[i]
+        part[i] = part[i + 2]
+        part[i + 2] = b
+        let a = part[i + 3].to_u64()
+        if a != 0 && a != 255 {
+            for k in 0..3u64 { part[i + k] = std.num.min(part[i + k].to_f32() * lift[a] + 0.5, 255.0).to_u8() }
+        }
+        i += 4
+    }
+}
+
+fn show(e: Engine, jobs: std.sync.Channel<Cmd>) -> u8 needs { ui.WindowHost, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let app = App { vw: 1180.0, vh: 820.0, home: e.home.clone(), root: tilde(e.root, e.home) }
+    let sh = ui.Window.open(app.vw, app.vh, "Bloodlet", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    for name in ["Luminari", "Didot", "Z003", "Liberation Serif", "DejaVu Serif", "serif"] { if sh.font(OLD, name, 4u8) { break } }
+    app.calm = sh.caps.has(ui.CAP_REDUCE_MOTION)
+    let art = Art.open(art_folder())
+    app.named = art.title.w > 0
+    // The flesh on its own, so that eyes and flying blood can move without redrawing it.
+    let meat = Canvas {}
+    let drawn: u64 = 0
+    let skin = Canvas {}
+    let top = Canvas {}
+    let smear = Canvas {}
+    let name = Canvas {}
+    let winked: u64 = 0
+    let seen: u64 = 0
+    let lived: u64 = 0
+    let cost: u64 = 0
+    let ran: f32 = -1.0
+    let w = ui.Scene.open<Msg>(4096, app.vw, app.vh)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let last = std.perf.now_ns()
+    let pulled: u64 = 0
+    let dirty = true
+    loop {
+        // Work in progress is worth redrawing for. Otherwise the window sleeps until something happens.
+        let wait: u64 = if app.moving || dirty || w.wants_frame_now() { 0 } else if app.life > 0.0 { 40 } else if app.phase is .Idle { 1000 } else { 60 }
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_window(wait, mut into, mut w, ui.OutlineText {})
+        }
+        let now = std.perf.now_ns()
+        let dt = std.num.min((now - last).to_f32() * 0.000000001, 0.05)
+        last = now
+        for i in 0..n {
+            let x = ev.get(i)
+            if x.kind != 1 { app.bored = 0.0 }
+            if x.kind == ui.engine.EV_BLUR { app.awake = false }
+            if x.kind == ui.engine.EV_FOCUS { app.awake = true }
+            // Input that changes something marks the scene for redrawing by itself.
+            if !sh.route_event(x, mut w, mut app) { return 0u8 }
+        }
+        // Polling applies a new window size to the scene without passing the event on.
+        if (w.slab.v.vw != app.vw || w.slab.v.vh != app.vh) && w.slab.v.vw > 10.0 && w.slab.v.vh > 10.0 {
+            app.vw = w.slab.v.vw
+            app.vh = w.slab.v.vh
+            app.place(From.Middle)
+            dirty = true
+        }
+        while !app.send.is_empty() {
+            let c = try { app.send.pop()? } catch { std.NotFound { .. } => { break } }
+            // Set here as well, so the window never sees the old phase before the worker wakes up.
+            if c is .Rescan { e.board.with { mut b => b = Board {} } }
+            if c is .Remove { picks } {
+                let n = picks.len()
+                e.board.with { mut b => b.phase = .Removing; b.done = 0; b.todo = n; b.log.clear() }
+            }
+            let _ = jobs.try_send(move c)
+        }
+        if !(app.phase is .Idle) && now - pulled > 100000000 {
+            pulled = now
+            refresh(e, mut app)
+            dirty = true
+        }
+        if now - winked > 14000000000 {
+            winked = now
+            app.wink()
+        }
+        app.glide(dt)
+        if app.moving { dirty = true }
+        let px = if sh.window_display() is .Some(d) { std.num.max(d.scale, 1.0) } else { 1.0 }
+        // On its own, the flesh moves slowly enough for 24 pictures a second.
+        // A big window gets fewer, so that looking at it never costs too much.
+        let due = app.life > 0.0 && now - lived > std.num.max(40000000, cost * 4)
+        if app.moving || due || app.rev != seen || dirty {
+            seen = app.rev
+            lived = now
+            let area = app.map_rect()
+            skin.fit(area.w * px, area.h * px)
+            let scene = app.scene(px)
+            let key = scene.flesh_key(skin.w, skin.h)
+            meat.fit(area.w * px, area.h * px)
+            if key != drawn {
+                drawn = key
+                draw_flesh(art, scene, meat.w, mut meat.dots)
+            }
+            draw_live(art, scene, meat.dots, skin.w, mut skin.dots)
+            cost = std.perf.now_ns() - now
+            post(mut sh, 1, skin.dots, skin.w, skin.h)
+            dirty = true
+        }
+        if top.fit(app.vw * px, HEAD_H * px) || app.flow != ran {
+            ran = app.flow
+            draw_drips(art, app.runs(art.runs), top.w, px, mut top.dots)
+            post(mut sh, 2, top.dots, top.w, top.h)
+            dirty = true
+        }
+        if app.named && name.fit(150.0 * px, 64.5 * px) {
+            draw_whole(art.title, name.w, name.h, mut name.dots)
+            post(mut sh, 4, name.dots, name.w, name.h)
+            dirty = true
+        }
+        if smear.fit((app.vw - SIDE * 2.0) * px, ROW_H * px) {
+            draw_whole(art.smear, smear.w, smear.h, mut smear.dots)
+            post(mut sh, 3, smear.dots, smear.w, smear.h)
+            dirty = true
+        }
+        if dirty { w.invalidate() }
+        dirty = false
+        let kind = w.step_host(app, mut sh)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, true) }
+        if w.quit { return 0u8 }
+    }
+}
+
+/// Runs the app until its window closes. A removal under way finishes the item it is on, then stops.
+pub fn run_window(e: Engine) -> u8 needs { ui.WindowHost, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<Cmd>()
+    let code: u8 = 0
+    scope {
+        let t = fork { worker(e, jobs) }
+        code = show(e, jobs)
+        e.stop.store(1, std.sync.Ordering.Relaxed)
+        jobs.close()
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Channel.release(move jobs)
+    code
+}

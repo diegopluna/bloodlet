@@ -1,0 +1,135 @@
+/// Eyes set into the flesh. Rendered balls that look every way sit under rendered lids that open and shut, and locked
+/// blocks have theirs sewn up.
+namespace bloodlet
+
+/// An eye in block number `of`, in pixels. `gx` and `gy` are where it looks, -1 to 1.
+@derive(Copy)
+pub struct Eye {
+    of: u64
+    x: f32
+    y: f32
+    /// Half the width of the opening.
+    r: f32
+    gx: f32
+    gy: f32
+    /// 0 is shut and 1 is open. Fear goes higher.
+    open: f32
+    /// 1 once it is dead and clouded over.
+    dead: f32
+    sewn: bool
+    seed: u32
+}
+
+/// Places the eyes of a block `w` by `h` points, clear of its label and of each other: x, y and half width.
+pub fn sockets(w: f32, h: f32, seed: u32) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = []
+    let small = lo(w, h)
+    if small < 74.0 { return out }
+    let want = std.num.min((w * h / 30000.0).to_u64() + 1, 4)
+    for i in 0..40u32 {
+        if out.len() >= want { break }
+        let size = if out.is_empty() { 0.85 + chance(i, 1, seed) * 0.15 } else { 0.40 + chance(i, 1, seed) * 0.45 }
+        let r = lo(small * 0.25, 46.0) * size
+        if r < 9.0 { continue }
+        let x = r * 1.7 + chance(i, 2, seed) * (w - r * 3.4)
+        let y = r * 1.3 + chance(i, 3, seed) * (h - r * 2.6)
+        // Labels are in the top left corner.
+        if y - r * 1.2 < 50.0 && (x - r * 1.7 < 190.0 || w < 240.0) { continue }
+        let free = true
+        for e in out {
+            let dx = e.0 - x
+            let dy = (e.1 - y) * 1.3
+            if dx * dx + dy * dy < (e.2 + r) * (e.2 + r) * 3.4 { free = false }
+        }
+        if free { out.push((x, y, r)) }
+    }
+    out
+}
+
+/// How the pictures were made. Everything is in halves of an opening, and one of those is `DENSE` pixels.
+const DENSE: f32 = 104.0
+const BALL_W: f32 = 239.0
+const BALL_H: f32 = 168.0
+const LID_W: f32 = 374.0
+const LID_H: f32 = 312.0
+const ROUND: f32 = 1.32
+/// How far open the lids are in each column.
+const OPEN: [f32; 9] = [0.0, 0.2, 0.4, 0.6, 0.76, 0.86, 0.96, 1.06, 1.18]
+
+/// What the grey iris is multiplied by.
+fn iris(k: Kind) -> Ink {
+    match k { .Worktree => ink(1.05, 1.15, 0.42), .Deps => ink(0.50, 0.95, 1.45), .Build => ink(1.90, 0.72, 0.16), .Cache => ink(1.35, 1.45, 1.30) }
+}
+
+/// Draws one line of one eye.
+fn stare(art: Art, e: Eye, m: Meat, s: Scene, y: u64, w: u64, mut row: [u8]) {
+    if art.balls.is_empty() || art.lids.is_empty() || art.balls[0].w == 0 || art.lids[0].w == 0 { return }
+    let copy = copy_for(e.r / DENSE)
+    let k = shrink(copy)
+    let balls = art.balls[copy]
+    let lids = art.lids[copy]
+    let fy = y.to_f32() + 0.5
+    let v = (fy - e.y) / e.r
+    let flip: f32 = if e.seed % 2 == 0 { 1.0 } else { -1.0 }
+    // The nearest frame, nudged by what is left over, so the gaze moves smoothly between frames.
+    let yaw = lo(hi(e.gx * 0.62 * flip, -0.62), 0.62)
+    let pitch = lo(hi(if e.gy > 0.0 { e.gy * 0.42 } else { e.gy * 0.62 }, -0.72), 0.42)
+    let col = ((yaw + 0.62) / 0.0775).round()
+    let line = ((pitch + 0.72) / 0.114).round()
+    let off_x = (yaw.sin() - (col * 0.0775 - 0.62).sin()) * ROUND
+    let off_y = (pitch.sin() - (line * 0.114 - 0.72).sin()) * ROUND
+    let wide: u64 = 0
+    for i in 1..9u64 { if (OPEN[i] - e.open).abs() < (OPEN[wide] - e.open).abs() { wide = i } }
+    let sort = sort_of(m)
+    let lid_x = if e.sewn { 0.0 } else { wide.to_f32() } * LID_W * k
+    let lid_y = sort.to_f32() * LID_H * k
+    let hue = iris(m.kind)
+    let room = dusk(s) * (1.0 + m.hot * 0.30 + s.beat * 0.20)
+    let bv = lo(hi((v - off_y) * DENSE + BALL_H * 0.5, 0.5), BALL_H - 1.0) * k + line * BALL_H * k - 0.5
+    let lv = v * DENSE + LID_H * 0.5
+    if lv < 1.0 || lv > LID_H - 4.0 { return }
+    let x0 = hi(hi(e.x - e.r * 1.78, m.x), 0.0).to_u64()
+    let x1 = std.num.min(hi(lo(e.x + e.r * 1.78, m.x + m.w), 0.0).to_u64(), w)
+    let side_y = lo(fy - m.y, m.y + m.h - fy)
+    for x in x0..x1 {
+        let fx = x.to_f32() + 0.5
+        let u = (fx - e.x) / e.r * flip
+        // It must not spill over the edge of its block.
+        let keep = unit(lo(side_y, lo(fx - m.x, m.x + m.w - fx)) / (7.0 * s.px) - 0.35)
+        if keep <= 0.0 { continue }
+        let light = room
+        if s.torch > 0.0 { let t = beam(s, fx, fy); light += t.k * 1.75 * t.z }
+        let see: f32 = keep
+        let fade_red: f32 = 1.0
+        let fade_rest: f32 = 1.0
+        if m.fill > 0.0 {
+            // The blood closes over it from the corners in, and leaves a ghost of it below the surface.
+            let deep = tide(m, s, fx, fy, (fy - m.y) / m.h * 2.0 - 1.0) - (0.86 - 0.42 * lo((u * u + v * v) * 0.4, 1.0))
+            if deep > 0.0 {
+                see = see * fade(deep * 3.4)
+                fade_red = fade(deep * 2.0)
+                fade_rest = fade(deep * 16.0)
+            }
+        }
+        let bow = 1.0 - u * u
+        if bow > 0.0 && !e.sewn {
+            let arch = bow * (1.0 - 0.14 * u) * (0.70 + 0.30 * bow)
+            let up = 0.06 * u - 0.10 * bow + 0.70 * arch * OPEN[wide]
+            let down = 0.06 * u - 0.10 * bow - 0.33 * bow * lo(OPEN[wide], 1.1)
+            if 0.0 - v < up + 0.05 && 0.0 - v > down - 0.05 {
+                let bu = lo(hi((u - off_x) * DENSE + BALL_W * 0.5, 0.5), BALL_W - 1.0) * k + col * BALL_W * k - 0.5
+                let t = tap(balls.dots.view_of(), balls.w, hi(bu, 0.0), hi(bv, 0.0))
+                let c = ink(t.r * t.r, t.g * t.g, t.b * t.b)
+                c = blend(c, tint(c, hue), t.a)
+                if e.dead > 0.0 { c = blend(c, ink(0.27, 0.25, 0.21), e.dead * (0.30 + t.a * 0.40)) }
+                lay(mut row, x * 4, lit(ink(c.r * fade_red, c.g * fade_rest, c.b * fade_rest), light * see), see)
+            }
+        }
+        let lu = u * DENSE + LID_W * 0.5
+        if lu < 1.0 || lu > LID_W - 4.0 { continue }
+        let t = tap(lids.dots.view_of(), lids.w, lid_x + lu * k - 0.5 * k, lid_y + lv * k - 0.5 * k)
+        if t.a < 0.004 { continue }
+        let q = light * see / t.a
+        lay(mut row, x * 4, ink(t.r * t.r * q * fade_red, t.g * t.g * q * fade_rest, t.b * t.b * q * fade_rest), t.a * see)
+    }
+}

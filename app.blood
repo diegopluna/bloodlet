@@ -1,0 +1,1116 @@
+/// What the window shows and how it reacts. Everything here works on a copy of the scan, so drawing never waits for it.
+namespace bloodlet
+
+const SIDE: f32 = 24.0
+const HEAD_H: f32 = 108.0
+const INFO_H: f32 = 34.0
+const TABS_H: f32 = 44.0
+const FOOT_H: f32 = 68.0
+const ROW_H: f32 = 48.0
+const GAP: f32 = 2.5
+/// The old-manuscript face, for the few big words.
+const OLD: u8 = 16
+
+pub enum Msg {
+    Toggle(u64)
+    /// A click on a block of the map, by its id.
+    Press(u64)
+    /// Look inside all worktrees, or inside the one at a position.
+    Group
+    Inside(u64)
+    Back
+    Hover(u64)
+    /// The pointer moved over the map, in points.
+    Gaze(f32, f32)
+    Tab(u64)
+    All
+    Clear
+    Ask
+    Cancel
+    Confirm
+    Rescan
+    Reveal(u64)
+    Nothing
+}
+
+/// Work for the thread behind the window.
+pub enum Cmd {
+    Rescan
+    Remove { picks: Vec<u64> }
+    Open { args: Vec<str> }
+}
+
+/// One block on the map. Its id is an item's position plus one, or `GROUP` for all worktrees together.
+pub struct Cell {
+    id: u64
+    kind: Kind
+    title: str
+    bytes: u64
+    /// How many of those bytes are picked.
+    picked: u64
+    locked: bool
+    opens: bool
+    /// Where it is heading, and where it is drawn right now.
+    goal: ui.Rect
+    at: ui.Rect
+    fill: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Spot { x: f32 = 0.0, y: f32 = 0.0 }
+
+pub const GROUP: u64 = 0xffffffff
+
+/// Where new blocks come from: their own middle, out of the block being opened, or back from the one being left.
+pub enum From { Middle, Into(ui.Rect), OutOf(u64) }
+
+pub struct Row {
+    /// Position in the scan's list of items.
+    ix: u64
+    kind: Kind
+    title: str
+    place: str
+    what: str
+    back: str
+    path: str
+    /// Space held by the item itself, and with everything found inside it.
+    own: u64
+    size: u64
+    shared: u64
+    nested: bool
+    age: str
+    lock: str
+    note: str
+    checked: bool
+}
+
+pub struct App {
+    vw: f32
+    vh: f32
+    home: str
+    root: str
+    rows: Vec<Row> = []
+    parents: Vec<u32> = []
+    owns: Vec<u64> = []
+    sel: Vec<bool> = []
+    /// What was picked when the removal under way began. It stays drowned until it goes.
+    doomed: Vec<bool> = []
+    phase: Phase = .Scanning
+    files: u64 = 0
+    at: str = ""
+    done: u64 = 0
+    todo: u64 = 0
+    scan_ms: u64 = 0
+    error: str = ""
+    deleted: u64 = 0
+    freed: u64 = 0
+    kept: u64 = 0
+    kept_why: str = ""
+    tab: u64 = 0
+    /// The worktree being looked into, as its position plus one, or 0.
+    open: u64 = 0
+    /// Id of the block under the pointer, or 0.
+    hover: u64 = 0
+    ask: bool = false
+    cells: Vec<Cell> = []
+    /// Picked bytes in each item and everything inside it.
+    bled: Vec<u64> = []
+    drops: Vec<Drop> = []
+    /// Blood on the glass after something burst.
+    stains: Vec<Stain> = []
+    /// Where the eyes look and where they should, in points, and how much they care, 0 to 1.
+    look: Spot = Spot {}
+    aim: Spot = Spot {}
+    watch: f32 = 0.0
+    watching: bool = false
+    /// Where the torch shines, and how brightly, 0 to 1.
+    lamp: Spot = Spot {}
+    torch: f32 = 0.0
+    /// Seconds into a blink, or 0.
+    blink: f32 = 0.0
+    /// Removed items that were worktrees or inside one.
+    gone: u64 = 0
+    clock: f32 = 0.0
+    /// Whether this window is the one in front. The flesh lives only then.
+    awake: bool = true
+    /// Seconds since anyone did anything here. It dozes off after a minute.
+    bored: f32 = 0.0
+    /// How alive it is, 0 to 1, and how many times its heart has beaten.
+    life: f32 = 0.0
+    heart: f32 = 0.0
+    slosh: f32 = 0.0
+    /// How far the blood at the top has run, 0 to 1.
+    flow: f32 = 0.0
+    /// Skip movement, for people who asked their system for less of it.
+    calm: bool = false
+    /// The picture of the name is ready to show.
+    named: bool = false
+    /// Goes up whenever the picture may have changed.
+    rev: u64 = 0
+    send: Vec<Cmd> = []
+    moving: bool = false
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+const BG: u32 = 0x090405
+const PANEL: u32 = 0x130809
+const TEXT: u32 = 0xf3e8da
+const MUTED: u32 = 0xb9a598
+const FAINT: u32 = 0x9a877c
+const BLOOD: u32 = 0xb3102a
+const WARN: u32 = 0xe3b34e
+
+fn kind_rgb(k: Kind) -> u32 {
+    match k { .Worktree => 0xd3283c, .Deps => 0xc4923a, .Build => 0x9668b8, .Cache => 0x7ba083 }
+}
+
+fn kind_tab(k: Kind) -> u64 { match k { .Worktree => 1, .Deps => 2, .Build => 3, .Cache => 4 } }
+
+fn tab_name(t: u64) -> str {
+    if t == 1 { "Worktrees" } else if t == 2 { "Dependencies" } else if t == 3 { "Build output" } else if t == 4 { "Caches" } else { "All" }
+}
+
+/// `secs` before now, in the largest unit that fits.
+pub fn age_text(newest: i64, now: i64) -> str {
+    if newest <= 0 { return "" }
+    let days = (now - newest) / 86400
+    if days <= 0 { return "Today" }
+    if days == 1 { return "Yesterday" }
+    if days < 14 { return "${days} days ago" }
+    if days < 60 { return "${days / 7} weeks ago" }
+    if days < 730 { return "${days / 30} months ago" }
+    "${days / 365} years ago"
+}
+
+pub fn tilde(path: str, home: str) -> str {
+    if home != "" && under(path, home) { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+fn count_text(n: u64) -> str {
+    if n < 1000 { return "${n}" }
+    let rest = n % 1000
+    let pad = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${count_text(n / 1000)},${pad}${rest}"
+}
+
+/// The last part of a branch name, which reads better than the random folder names some tools give worktrees.
+fn branch_title(it: Item) -> str {
+    if it.branch == "" || it.branch == "detached" { return std.path.file_name(it.path) ?? it.path.clone() }
+    std.path.file_name(it.branch) ?? it.branch.clone()
+}
+
+/// `tree` names the worktree an item sits directly in, or is empty.
+fn row_of(it: Item, ix: u64, size: u64, tree: str, home: str, now: i64) -> Row {
+    let folder = std.path.parent(it.path) ?? ""
+    let name = std.path.file_name(it.path) ?? it.path.clone()
+    let title = if it.kind is .Worktree { branch_title(it) } else if tree != "" { tree.clone() } else if it.kind is .Cache { it.what.clone() } else { std.path.file_name(folder) ?? name.clone() }
+    let what = if it.kind is .Worktree {
+        let of = repo_name(common_dir(it.gitdir))
+        if it.branch == "detached" { "Worktree of ${of}, on no branch" } else { "Worktree of ${of}" }
+    } else if it.kind is .Cache { "Cache" } else { it.what.clone() }
+    Row {
+        ix, kind: it.kind, title, place: tilde(it.path, home), what, back: it.back.clone(), path: it.path.clone(), own: it.own, size, nested: it.parent != 0
+        shared: it.shared, age: age_text(it.newest, now), lock: it.lock.clone(), note: it.note.clone(), checked: it.checked
+    }
+}
+
+/// Takes a fresh copy of the scan. Blocks keep their place on screen and glide to the new one.
+pub fn App.pull(mut s: App, b: Board, now: i64) {
+    let sums = totals(b.items)
+    s.rows.clear()
+    s.parents.clear()
+    s.owns.clear()
+    for i in 0..b.items.len() {
+        s.parents.push(b.items[i].parent)
+        s.owns.push(if b.items[i].removed { 0 } else { b.items[i].own })
+        let shows = !b.items[i].removed && !b.items[i].dropped && !(b.items[i].ask_git && !b.items[i].checked)
+        if shows && (b.items[i].kind is .Worktree || sums[i] >= SMALL) {
+            let p = b.items[i].parent.to_u64()
+            let tree = if p != 0 && (std.path.parent(b.items[i].path) ?? "") == b.items[p - 1].path { branch_title(b.items[p - 1]) } else { "" }
+            s.rows.push(row_of(b.items[i], i, sums[i], tree, s.home, now))
+        }
+    }
+    s.rows.sort_by(|x, y| if x.size > y.size { .Less } else if x.size < y.size { .Greater } else if x.ix < y.ix { .Less } else { .Greater })
+    while s.sel.len() < b.items.len() { s.sel.push(false) }
+    while s.sel.len() > b.items.len() { let _ = s.sel.pop() ?? false }
+    for r in s.rows { if r.lock != "" || !r.checked { s.sel[r.ix] = false } }
+    for i in 0..b.items.len() { if b.items[i].removed || b.items[i].dropped { s.sel[i] = false } }
+    s.phase = b.phase
+    if s.phase is .Idle { s.doomed.clear() }
+    s.files = b.files
+    s.at = tilde(b.at, s.home)
+    s.done = b.done
+    s.todo = b.todo
+    s.scan_ms = b.scan_ms
+    s.error = b.error.clone()
+    s.deleted = 0
+    s.freed = 0
+    s.kept = 0
+    for o in b.log { if o.ok { s.deleted += 1; s.freed += o.bytes } else { s.kept += 1; s.kept_why = "${std.path.file_name(o.path) ?? ""}: ${o.why}" } }
+    if s.open != 0 && (s.open > b.items.len() || b.items[s.open - 1].removed) { s.open = 0 }
+    // What was just removed bursts where it stood. Behind the shared block, that is the shared block.
+    let gone: u64 = 0
+    for i in 0..b.items.len() { if b.items[i].removed && (b.items[i].kind is .Worktree || b.items[i].parent != 0) { gone += 1 } }
+    let hurt = gone > s.gone
+    s.gone = gone
+    if !s.calm {
+        if hurt { for c in s.cells { if c.id == GROUP { spray(c.at, gone.to_u32(), mut s.drops, mut s.stains) } } }
+        for c in s.cells { if c.id != GROUP && c.id <= b.items.len() && c.at.w > 1.0 && b.items[c.id - 1].removed { spray(c.at, c.id.to_u32(), mut s.drops, mut s.stains) } }
+    }
+    s.place(From.Middle)
+}
+
+/// Throws blood and scraps out of a block that is going away.
+fn spray(r: ui.Rect, seed: u32, mut into: Vec<Drop>, mut wall: Vec<Stain>) {
+    let n = std.num.min((r.w * r.h / 320.0).to_u32() + 16, 120)
+    for i in 0..n {
+        let a = chance(i, 1, seed) * 6.283
+        let v = 60.0 + chance(i, 2, seed) * 430.0
+        let chunk = i % 6 == 0
+        let size = chance(i, 5, seed) * chance(i, 6, seed)
+        into.push(Drop {
+            x: r.x + r.w * chance(i, 3, seed), y: r.y + r.h * chance(i, 4, seed), vx: a.cos() * v, vy: a.sin() * v - 170.0
+            r: if chunk { 4.0 + size * 9.0 } else { 1.3 + size * 7.0 }, life: 0.35 + chance(i, 7, seed) * 0.75, chunk
+        })
+    }
+    // The worst of it hits the glass at once.
+    let most = lo(lo(r.w, r.h) * 0.13, 30.0)
+    if most > 5.0 {
+        for i in 0..3u32 {
+            wall.push(Stain {
+                x: r.x + r.w * (0.2 + chance(i, 31, seed) * 0.6), y: r.y + r.h * (0.2 + chance(i, 32, seed) * 0.5), r: most * (1.0 - i.to_f32() * 0.25), run: 0.0
+                life: 4.5 + chance(i, 33, seed), seed: seed * 13 + i * 5
+            })
+        }
+    }
+}
+
+/// A spurt from where something was just picked.
+fn App.stab(mut s: App, id: u64) {
+    if s.calm { return }
+    for c in s.cells {
+        if c.id != id || c.at.w < 4.0 { continue }
+        let x = if s.watching && c.at.contains(s.aim.x, s.aim.y) { s.aim.x } else { c.at.x + c.at.w * 0.5 }
+        let y = if s.watching && c.at.contains(s.aim.x, s.aim.y) { s.aim.y } else { c.at.y + c.at.h * 0.5 }
+        let seed = (s.rev % 9973).to_u32() * 31 + 7
+        for i in 0..30u32 {
+            let a = -1.57 + (chance(i, 1, seed) - 0.5) * 1.7
+            let v = 90.0 + chance(i, 2, seed) * 330.0
+            s.drops.push(Drop { x, y, vx: a.cos() * v, vy: a.sin() * v, r: 1.0 + chance(i, 3, seed) * chance(i, 4, seed) * 5.0, life: 0.30 + chance(i, 5, seed) * 0.45 })
+        }
+    }
+}
+
+pub fn App.map_rect(s: App) -> ui.Rect {
+    let h = (s.vh - HEAD_H - INFO_H - TABS_H - FOOT_H) * 0.48
+    ui.Rect.new(0.0, 0.0, (s.vw - SIDE * 2.0).max(10.0), h.max(60.0))
+}
+
+/// The size a row adds to what is on show, never counting anything twice. Among worktrees alone, each one stands for all
+/// it holds. Otherwise what sits inside it has a block of its own.
+pub fn App.share(s: App, r: Row, tab: u64) -> u64 {
+    if tab == 1 { if r.nested { 0 } else { r.size } } else { r.own }
+}
+
+/// Whether anything worth listing sits inside the worktree at `ix`.
+fn App.has_inside(s: App, ix: u64) -> bool {
+    for r in s.rows { if r.nested && s.inside(r.ix, ix) { return true } }
+    false
+}
+
+fn App.inside(s: App, ix: u64, outer: u64) -> bool {
+    let at = s.parents[ix]
+    while at != 0 {
+        if at.to_u64() - 1 == outer { return true }
+        at = s.parents[at.to_u64() - 1]
+    }
+    false
+}
+
+/// Whether a row belongs to the view on show. Worktrees and what they hold sit behind one block until opened.
+pub fn App.listed(s: App, r: Row) -> bool {
+    if s.open != 0 { return r.ix == s.open - 1 || s.inside(r.ix, s.open - 1) }
+    if s.tab == 0 { return !r.nested && !(r.kind is .Worktree) }
+    if s.tab == 1 { return r.kind is .Worktree && !r.nested }
+    s.tab == kind_tab(r.kind)
+}
+
+/// What to call a row in the view on show. Inside a worktree, that is where it sits in there.
+fn App.name(s: App, r: Row) -> str {
+    if s.open == 0 || !r.nested { return r.title.clone() }
+    if s.row_at(s.open - 1) is .Some(i) {
+        let top = "${s.rows[i].path}/"
+        if r.path.starts_with(top) { return "${r.path[top.len()..r.path.len()]}" }
+    }
+    r.title.clone()
+}
+
+/// Adds up what is picked in each item.
+fn App.tally(mut s: App) {
+    s.bled.clear()
+    for i in 0..s.owns.len() { s.bled.push(if s.bleeds(i) { s.owns[i] } else { 0 }) }
+    for i in 0..s.owns.len() {
+        let own = if s.bleeds(i) { s.owns[i] } else { 0 }
+        let at = s.parents[i]
+        while at != 0 {
+            s.bled[at.to_u64() - 1] += own
+            at = s.parents[at.to_u64() - 1]
+        }
+    }
+}
+
+/// The blocks for the view on show, largest first.
+pub fn App.wanted(s: App) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let spot = ui.Rect.zero()
+    if s.tab == 0 && s.open == 0 {
+        let bytes: u64 = 0
+        let picked: u64 = 0
+        for r in s.rows { if r.kind is .Worktree && !r.nested { bytes += r.size; picked += s.bled[r.ix] } }
+        if bytes > 0 { out.push(Cell { id: GROUP, kind: .Worktree, title: "Worktrees", bytes, picked, locked: false, opens: true, goal: spot, at: spot }) }
+    }
+    for r in s.rows {
+        if !s.listed(r) { continue }
+        let whole = s.tab == 1 && s.open == 0
+        let own_files = s.open == r.ix + 1
+        let bytes = if whole { r.size } else { r.own }
+        if bytes == 0 { continue }
+        let picked = if whole { s.bled[r.ix] } else if s.bleeds(r.ix) { r.own } else { 0 }
+        out.push(Cell {
+            id: r.ix + 1, kind: r.kind, title: if own_files { "Checked-out files" } else { s.name(r) }, bytes, picked, locked: r.lock != ""
+            opens: whole && s.has_inside(r.ix), goal: spot, at: spot
+        })
+    }
+    out.sort_by(|x, y| if x.bytes > y.bytes { .Less } else if x.bytes < y.bytes { .Greater } else if x.id < y.id { .Less } else { .Greater })
+    out
+}
+
+/// Works out where every block goes and keeps the ones already on screen gliding from where they are.
+pub fn App.place(mut s: App, from: From) {
+    s.tally()
+    s.rev += 1
+    let area = s.map_rect()
+    let next = s.wanted()
+    let sizes: Vec<u64> = []
+    for c in next { sizes.push(c.bytes) }
+    let spots = treemap(sizes, area)
+    let left = ui.Rect.zero()
+    if from is .OutOf(id) { for i in 0..next.len() { if next[i].id == id { left = spots[i] } } }
+    for i in 0..next.len() {
+        let g = spots[i]
+        next[i].goal = g
+        next[i].fill = next[i].picked.to_f32() / next[i].bytes.to_f32()
+        next[i].at = match from {
+            .Into(r) => ui.Rect.new(r.x + g.x * r.w / area.w, r.y + g.y * r.h / area.h, g.w * r.w / area.w, g.h * r.h / area.h)
+            .OutOf(_) => if left.w > 1.0 && left.h > 1.0 {
+                let kx = area.w / left.w
+                let ky = area.h / left.h
+                ui.Rect.new((g.x - left.x) * kx, (g.y - left.y) * ky, g.w * kx, g.h * ky)
+            } else { g }
+            .Middle => ui.Rect.new(g.x + g.w * 0.5, g.y + g.h * 0.5, 0.01, 0.01)
+        }
+        if from is .Middle {
+            for c in s.cells { if c.id == next[i].id { next[i].at = c.at; next[i].fill = c.fill; break } }
+        }
+    }
+    s.cells = move next
+    s.moving = true
+}
+
+fn step(a: f32, b: f32, k: f32) -> f32 { if (b - a).abs() < 0.3 { b } else { a + (b - a) * k } }
+
+/// The whole map throbs while there is work going on.
+pub fn App.beat(s: App) -> f32 { if s.calm || s.phase is .Idle { 0.0 } else { thump(s.heart) } }
+
+/// Moves the picture on by `dt` seconds.
+pub fn App.glide(mut s: App, dt: f32) {
+    s.clock += dt
+    let run = s.flow_goal()
+    if s.calm {
+        for i in 0..s.cells.len() {
+            s.cells[i].at = s.cells[i].goal
+            s.cells[i].fill = s.cells[i].picked.to_f32() / s.cells[i].bytes.to_f32()
+        }
+        s.flow = run
+        s.look = s.aim
+        s.watch = if s.watching { 1.0 } else { 0.0 }
+        if s.lit_spot() is .Some(p) { s.lamp = p; s.torch = 1.0 } else { s.torch = 0.0 }
+        s.slosh = 0.0
+        s.life = 0.0
+        s.moving = false
+        return
+    }
+    // The more is picked, the more afraid it is.
+    s.heart = (s.heart + dt * (if s.phase is .Idle { 0.85 + s.flow * 0.75 } else { 1.7 })) % 1024.0
+    s.bored += dt
+    let will: f32 = if s.awake && (s.bored < 60.0 || !(s.phase is .Idle)) { 1.0 } else { 0.0 }
+    s.life = if (will - s.life).abs() < 0.01 { will } else { s.life + (will - s.life) * (1.0 - (0.0 - dt * 2.5).exp()) }
+    let still = s.phase is .Idle
+    let k = 1.0 - (0.0 - dt * 13.0).exp()
+    let kf = 1.0 - (0.0 - dt * 6.0).exp()
+    for i in 0..s.cells.len() {
+        let a = s.cells[i].at
+        let g = s.cells[i].goal
+        if a.x != g.x || a.y != g.y || a.w != g.w || a.h != g.h {
+            still = false
+            s.cells[i].at = ui.Rect.new(step(a.x, g.x, k), step(a.y, g.y, k), step(a.w, g.w, k), step(a.h, g.h, k))
+        }
+        let want = s.cells[i].picked.to_f32() / s.cells[i].bytes.to_f32()
+        let gap = want - s.cells[i].fill
+        if gap != 0.0 {
+            still = false
+            s.cells[i].fill = if gap.abs() < 0.004 { want } else { s.cells[i].fill + gap * kf }
+            if gap.abs() > 0.02 { s.slosh = 1.0 }
+        }
+    }
+    s.slosh = if s.slosh < 0.02 { 0.0 } else { s.slosh * (0.0 - dt * 1.7).exp() }
+    let gap = run - s.flow
+    s.flow = if gap.abs() < 0.003 { run } else { s.flow + gap * (1.0 - (0.0 - dt * 1.8).exp()) }
+    let kept: Vec<Drop> = []
+    let area = s.map_rect()
+    let i: u32 = 0
+    for d in s.drops {
+        i += 1
+        let n = Drop { x: d.x + d.vx * dt, y: d.y + d.vy * dt, vx: d.vx, vy: d.vy + 900.0 * dt, r: d.r, life: d.life - dt, chunk: d.chunk }
+        if n.y > area.h + 20.0 { continue }
+        if n.life > 0.0 { kept.push(n); continue }
+        // Some of it hits the glass.
+        if d.r > 1.8 && s.stains.len() < 90 && area.contains(n.x, n.y) { s.stains.push(Stain { x: n.x, y: n.y, r: d.r * 1.9, run: 0.0, life: 3.4 + chance(i, 1, 77), seed: i * 13 + 5 }) }
+    }
+    let left: Vec<Stain> = []
+    for d in s.stains {
+        let pull = lo(d.r * (0.4 + chance(d.seed, 2, 78) * 2.4), 24.0) * lo(d.life * 0.5, 1.0)
+        let n = Stain { x: d.x, y: d.y, r: d.r, run: if d.r > 5.0 { d.run + pull * dt } else { 0.0 }, life: d.life - dt, seed: d.seed }
+        if n.life > 0.0 { left.push(n) }
+    }
+    s.stains = move left
+    let ke = 1.0 - (0.0 - dt * 14.0).exp()
+    let mind: f32 = if s.watching { 1.0 } else { 0.0 }
+    s.look = Spot { x: step(s.look.x, s.aim.x, ke), y: step(s.look.y, s.aim.y, ke) }
+    s.watch = if (mind - s.watch).abs() < 0.01 { mind } else { s.watch + (mind - s.watch) * ke }
+    // The torch swings over to its next spot, and comes on where it's needed when it was off.
+    let spot = s.lit_spot()
+    let shine: f32 = if spot is .Some(_) { 1.0 } else { 0.0 }
+    let held = true
+    if spot is .Some(p) {
+        s.lamp = if s.torch == 0.0 { p } else { Spot { x: step(s.lamp.x, p.x, ke), y: step(s.lamp.y, p.y, ke) } }
+        held = s.lamp.x == p.x && s.lamp.y == p.y
+    }
+    s.torch = if (shine - s.torch).abs() < 0.01 { shine } else { s.torch + (shine - s.torch) * (1.0 - (0.0 - dt * 6.0).exp()) }
+    if s.blink > 0.0 { s.blink = if s.blink > 0.56 { 0.0 } else { s.blink + dt } }
+    s.drops = move kept
+    s.moving = !still || s.slosh > 0.0 || s.flow != run || !s.drops.is_empty() || !s.stains.is_empty() || s.blink > 0.0 || s.watch != mind || s.look.x != s.aim.x || s.look.y != s.aim.y || s.torch != shine || !held
+}
+
+/// What the torch should light: the pointer's spot on the map, or the block of the row under the pointer.
+fn App.lit_spot(s: App) -> Option<Spot> {
+    let area = s.map_rect()
+    if s.watching && area.contains(s.aim.x, s.aim.y) { return .Some(s.aim) }
+    if s.hover != 0 { for c in s.cells { if c.id == s.hover { return .Some(Spot { x: c.at.x + c.at.w * 0.5, y: c.at.y + c.at.h * 0.5 }) } } }
+    .None
+}
+
+/// The more is picked, the further the blood runs.
+fn App.flow_goal(s: App) -> f32 {
+    let all: u64 = 0
+    let some: u64 = 0
+    for i in 0..s.owns.len() { all += s.owns[i]; if i < s.bled.len() && s.parents[i] == 0 { some += s.bled[i] } }
+    if all == 0 { 0.0 } else { (some.to_f32() / all.to_f32()).sqrt() }
+}
+
+/// The map's blocks in pixels, for drawing.
+pub fn App.meats(s: App, px: f32) -> Vec<Meat> {
+    let out: Vec<Meat> = []
+    for c in s.cells {
+        let r = c.at.inset(GAP * 0.5)
+        out.push(Meat {
+            x: r.x * px, y: r.y * px, w: r.w * px, h: r.h * px, kind: c.kind, fill: unit(c.fill), hot: if s.hover == c.id { 1.0 } else { 0.0 }
+            locked: c.locked, seed: (c.id % 100003).to_u32() * 977 + 31
+        })
+    }
+    out
+}
+
+/// The eyes in those blocks. They sit where the finished layout puts them, so they don't jump about while it moves.
+fn App.eyes(s: App, px: f32) -> Vec<Eye> {
+    let out: Vec<Eye> = []
+    for i in 0..s.cells.len() {
+        let c = s.cells[i]
+        let seed = (c.id % 100003).to_u32() * 57 + 11
+        if c.goal.w < 1.0 || c.goal.h < 1.0 || c.at.w < 20.0 || c.at.h < 20.0 { continue }
+        let kx = c.at.w / c.goal.w
+        let ky = c.at.h / c.goal.h
+        let n: u32 = 0
+        for k in sockets(c.goal.w, c.goal.h, seed) {
+            n += 1
+            let x = c.at.x + k.0 * kx
+            let y = c.at.y + k.1 * ky
+            let dx = s.look.x - x
+            let dy = s.look.y - y
+            let far = (dx * dx + dy * dy).sqrt() + 46.0
+            // With nothing to stare at, it glances about.
+            let own = (s.clock + chance(n, 6, seed) * 9.0) / (1.6 + chance(n, 7, seed) * 2.2)
+            let turn = own.floor().to_u32()
+            let glide = soft(0.0, 0.07, own - own.floor())
+            let idle_x = mixf(glance(turn, n, seed), glance(turn + 1, n, seed), glide) * mixf(0.5, 1.0, s.life)
+            let idle_y = mixf(glance(turn, n + 40, seed), glance(turn + 1, n + 40, seed), glide) * 0.4 * s.life + 0.05
+            let gx = mixf(idle_x, dx / far, s.watch)
+            let gy = mixf(idle_y, dy / far, s.watch)
+            // Picking a block terrifies it, and a full one is gone.
+            let fear = unit(c.fill * 5.0)
+            let dead = soft(0.80, 1.0, c.fill)
+            let phase = (s.blink - chance(n, 2, seed) * 0.30) / 0.25
+            let shut = if s.blink > 0.0 && phase > 0.0 && phase < 1.0 { 1.0 - (phase * 2.0 - 1.0).abs() } else { 0.0 }
+            if s.life > 0.0 {
+                // Each one blinks in its own time.
+                let span = 3.5 + chance(n, 8, seed) * 5.0
+                let at = ((s.clock + chance(n, 9, seed) * 9.0) % span) / 0.24
+                if at < 1.0 { shut = hi(shut, 1.0 - (at * 2.0 - 1.0).abs()) }
+            }
+            let open = (0.80 + chance(n, 3, seed) * 0.16 + fear * 0.24 - dead * 0.34) * (1.0 - unit(shut * 1.3))
+            out.push(Eye {
+                of: i, x: x * px, y: y * px, r: k.2 * px * lo(kx, ky), gx: gx * (1.0 - dead), gy: mixf(gy, -1.15, dead), open, dead
+                sewn: c.locked, seed: seed + n
+            })
+        }
+    }
+    out
+}
+
+/// Where an eye looks at its `turn`th glance, -1 to 1.
+fn glance(turn: u32, n: u32, seed: u32) -> f32 { let c = chance(turn, n * 7 + 3, seed) - 0.5; c * c.abs() * 3.4 }
+
+/// The whole picture of the map, in pixels.
+pub fn App.scene(s: App, px: f32) -> Scene {
+    let drops: Vec<Drop> = []
+    for d in s.drops { drops.push(Drop { x: d.x * px, y: d.y * px, vx: d.vx, vy: d.vy, r: d.r * px, life: d.life, chunk: d.chunk }) }
+    let stains: Vec<Stain> = []
+    for d in s.stains { stains.push(Stain { x: d.x * px, y: d.y * px, r: d.r * px, run: d.run * px, life: d.life, seed: d.seed }) }
+    let area = s.map_rect()
+    Scene { meats: s.meats(px), eyes: s.eyes(px), drops, stains, px, clock: s.clock, slosh: s.slosh, beat: s.beat(), tx: s.lamp.x * px, ty: s.lamp.y * px, torch: s.torch, life: s.life, heart: s.heart, heart_x: area.w * 0.42, heart_y: area.h * 0.5 }
+}
+
+/// Starts a blink.
+pub fn App.wink(mut s: App) { if !s.calm && s.blink == 0.0 { s.blink = 0.001; s.moving = true } }
+
+/// The runs along the top edge, kept off the title and the button.
+pub fn App.runs(s: App, all: Vec<Drip>) -> Vec<Drip> {
+    lengths(all, s.vw, s.flow, [(0.0, 84.0, 9.0), (84.0, hi(s.vw * 0.5, 640.0), 50.0), (s.vw - 140.0, s.vw, 46.0), (0.0, s.vw, HEAD_H - 8.0)])
+}
+
+/// Whether item `ix` goes, either picked itself or inside something picked.
+pub fn App.covered(s: App, ix: u64) -> bool { marked(s.sel, s.parents, ix) }
+
+/// Whether item `ix` is drawn full of blood: picked, or on its way out.
+fn App.bleeds(s: App, ix: u64) -> bool { s.covered(ix) || (s.doomed.len() == s.owns.len() && marked(s.doomed, s.parents, ix)) }
+
+/// Whether `ix` or anything it sits in is marked.
+fn marked(marks: Vec<bool>, parents: Vec<u32>, ix: u64) -> bool {
+    if marks[ix] { return true }
+    let at = parents[ix]
+    while at != 0 {
+        if marks[at.to_u64() - 1] { return true }
+        at = parents[at.to_u64() - 1]
+    }
+    false
+}
+
+pub fn App.picked_bytes(s: App) -> u64 {
+    let sum: u64 = 0
+    for i in 0..s.owns.len() { if s.owns[i] > 0 && s.covered(i) { sum += s.owns[i] } }
+    sum
+}
+
+pub fn App.picked(s: App) -> u64 {
+    let n: u64 = 0
+    for x in s.sel { if x { n += 1 } }
+    n
+}
+
+pub fn Row.free(r: Row) -> bool { r.checked && r.lock == "" }
+
+fn App.row_at(s: App, ix: u64) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].ix == ix { return .Some(i) } }
+    .None
+}
+
+fn App.block_at(s: App, x: f32, y: f32) -> u64 {
+    for c in s.cells { if c.at.contains(x, y) { return c.id } }
+    0
+}
+
+fn App.head(s: App, mut v: ui.View<Msg>) {
+    // The top strip belongs to the window's own buttons.
+    let pad = v.style(ui.Style { pad: ui.Insets { left: SIDE, top: 36.0, right: SIDE, bottom: 0.0 } })
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 14.0, style: pad }) { mut v =>
+        let name = v.style(ui.Style { color: .Some(rgb(0xe0304a)), font: ui.Font.sized(30.0, OLD) })
+        let dim = v.style(ui.Style { color: .Some(rgb(MUTED)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+        // The name is a picture too, once that has loaded.
+        if s.named {
+            v.stack("title", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 64.5 } }) { mut v =>
+                // Screen readers read this one.
+                v.text("name", "Bloodlet", v.style(ui.Style { color: .Some(ui.Color.from_rgb(0, 0.0)), font: ui.Font.sized(30.0, OLD) }))
+                v.image("picture", ui.Size { w: 150.0, h: 64.5 }, picture(4))
+                v.decorative()
+            }
+        } else { v.text("name", "Bloodlet", name) }
+        let root = fit_end(mut v, s.root, s.vw * 0.4, ui.Font.sized(12.5, ui.FACE_REGULAR))
+        let line = match s.phase {
+            .Scanning => "Scanning ${root}, ${count_text(s.files)} files so far"
+            .Checking => "Checking what's safe to remove, ${s.done} of ${s.todo}"
+            .Removing => "Deleting ${std.num.min(s.done + 1, s.todo)} of ${s.todo}"
+            .Idle => if s.error != "" { s.error.clone() } else { "${count_text(s.files)} files in ${root}, scanned in ${s.scan_ms / 1000}.${s.scan_ms % 1000 / 100} s" }
+        }
+        v.text_box("line", line, .Fill, .Hug, dim)
+        if s.phase is .Idle { quiet_button(mut v, "rescan", "Scan again", Msg.Rescan) }
+    }
+}
+
+fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(rgb(TEXT)), bg: .Some(rgb(0x2b1114)), hover_bg: .Some(rgb(0x42181d))
+        pressed_bg: .Some(rgb(0x1d0b0d)), radius: 8.0, pad: ui.Insets.xy(14.0, 7.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+fn red_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(if on { 0xffffff } else { FAINT }))
+        bg: .Some(rgb(if on { BLOOD } else { 0x2b1114 })), hover_bg: .Some(rgb(if on { 0xcf1a36 } else { 0x2b1114 }))
+        pressed_bg: .Some(rgb(if on { 0x8a0c1f } else { 0x2b1114 })), radius: 9.0, pad: ui.Insets.xy(18.0, 9.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 38.0 }, st, if on { move msg } else { Msg.Nothing })
+    if !on { v.describe(ui.DISABLED, "") }
+}
+
+/// Text with a dark edge, so it reads over any flesh.
+fn etched(mut v: ui.View<Msg>, text: str, at: ui.Rect, font: ui.Font, ink: ui.Color) {
+    for o in [(0.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, -1.0f32), (-1.0f32, 0.0f32)] {
+        let _ = v.paint_text(text, ui.PaintText { at: at.offset(o.0, o.1), color: rgb(0x120203).with_alpha(0.6), font })
+    }
+    let _ = v.paint_text(text, ui.PaintText { at, color: ink, font })
+}
+
+fn App.map(s: App, mut v: ui.View<Msg>) {
+    let area = s.map_rect()
+    v.stack("map", ui.Box { w: .Fixed { pt: area.w }, h: .Fixed { pt: area.h }, style: v.style(ui.Style { clip_children: true, bg: .Some(rgb(PANEL)), radius: 12.0 }) }) { mut v =>
+        v.image("flesh", ui.Size { w: area.w, h: area.h }, picture(1))
+        v.decorative()
+        v.stack("names", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for c in s.cells {
+                let at = c.at.inset(GAP * 0.5)
+                if at.w <= 62.0 || at.h <= 28.0 { continue }
+                let big = at.w > 210.0 && at.h > 96.0
+                let font = if big && c.id == GROUP { ui.Font.sized(24.0, OLD) } else if big { ui.Font.sized(18.0, ui.FACE_SEMIBOLD) } else { ui.Font.sized(12.0, ui.FACE_SEMIBOLD) }
+                let ink = rgb(if c.locked { 0xcdbcae } else { 0xfff6ea })
+                let line: f32 = if big { 27.0 } else { 16.0 }
+                etched(mut v, fit(mut v, c.title, at.w - 22.0, font), ui.Rect.new(at.x + 11.0, at.y + 8.0, at.w - 14.0, line), font, ink)
+                if at.h > 50.0 {
+                    let small = ui.Font.sized(if big { 13.0 } else { 11.5 }, ui.FACE_MEDIUM)
+                    let text = if c.picked > 0 && c.picked < c.bytes { "${size_text(c.picked)} of ${size_text(c.bytes)}" } else { size_text(c.bytes) }
+                    etched(mut v, fit(mut v, text, at.w - 22.0, small), ui.Rect.new(at.x + 11.0, at.y + 9.0 + line, at.w - 14.0, 17.0), small, ink)
+                }
+            }
+            if s.cells.is_empty() && !(s.phase is .Scanning) {
+                let _ = v.paint_text("Bled dry. Nothing left to clean up.", ui.PaintText {
+                    at: ui.Rect.new(0.0, 0.0, 460.0, 30.0), color: rgb(MUTED), font: ui.Font.aligned(20.0, OLD, .Center), pin_x: .Center, pin_y: .Center
+                })
+            }
+        }
+    }
+    v.on_input({ move e =>
+        let at = s.block_at(e.x, e.y)
+        match e.kind {
+            .Move => .Send(Msg.Gaze(e.x, e.y))
+            .Leave => .Send(Msg.Hover(0))
+            .Down { .. } => if at == 0 { .Pass } else { .Send(Msg.Press(at)) }
+            _ => .Pass
+        }
+    })
+}
+
+/// Shortens `text` until it fits in `w` points, keeping its end, which is where paths differ.
+fn fit_end(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> str {
+    let full = v.measure_text(text, font)
+    if full <= w || text.len() < 8 { return text.clone() }
+    let keep = (text.len().to_f32() * (w - 12.0).max(0.0) / full).to_u64()
+    let from = text.floor_char_boundary(text.len() - std.num.min(keep, text.len()))
+    "…${text[from..text.len()]}"
+}
+
+fn fit(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> str {
+    let full = v.measure_text(text, font)
+    if full <= w { return text.clone() }
+    let keep = (text.len().to_f32() * (w - 10.0).max(0.0) / full).to_u64()
+    "${text[0..text.floor_char_boundary(keep)]}…"
+}
+
+/// One line about the block or row under the pointer, or a legend when there is none.
+fn App.info(s: App, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 6.0, right: 2.0, bottom: 0.0 } })
+    v.row("info", ui.Box { h: .Fixed { pt: INFO_H }, align: .Center, gap: 8.0, style: pad }) { mut v =>
+        let dim = v.style(ui.Style { color: .Some(rgb(MUTED)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        let found: Option<u64> = if s.hover == 0 || s.hover == GROUP { .None } else { s.row_at(s.hover - 1) }
+        if s.hover == GROUP {
+            let n: u64 = 0
+            let shut: u64 = 0
+            for r in s.rows { if r.kind is .Worktree && !r.nested { n += 1; if r.lock != "" { shut += 1 } } }
+            v.text("line", "${plural(n, "worktree", "worktrees")} with everything inside them, ${shut} locked. Click to look inside.", dim)
+        } else if found is .Some(i) && s.open == s.hover {
+            v.text("line", "The files git checked out. Picking them picks the whole worktree, with everything inside it.", dim)
+        } else if found is .Some(i) {
+            let extra = if s.rows[i].shared >= SMALL { ", plus ${size_text(s.rows[i].shared)} shared with other folders" } else { "" }
+            let state = if s.rows[i].lock != "" { "Can't be removed: ${s.rows[i].lock}" } else { "To get it back: ${s.rows[i].back}" }
+            let whole = s.tab == 1 && s.open == 0
+            let look = if whole && s.has_inside(s.rows[i].ix) { "   Click its block to look inside." } else { "" }
+            let line = "${s.rows[i].place}   ${s.rows[i].what}, ${size_text(if whole { s.rows[i].size } else { s.rows[i].own })}${extra}.   ${state}.${look}"
+            v.text("line", fit(mut v, line, s.vw - SIDE * 2.0 - 8.0, ui.Font.sized(12.0, ui.FACE_REGULAR)), dim)
+        } else {
+            for k in [Kind.Worktree, Kind.Deps, Kind.Build, Kind.Cache] {
+                let t = kind_tab(k)
+                v.row_ix(t, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(rgb(kind_rgb(k))), radius: 3.0 }) })
+                    v.text("name", tab_name(t), dim)
+                }
+            }
+            v.text("rest", "Scabs are locked because removing them could lose work", dim)
+        }
+    }
+}
+
+fn App.tabs(s: App, mut v: ui.View<Msg>) {
+    v.row("tabs", ui.Box { h: .Fixed { pt: TABS_H }, align: .Center, gap: 6.0 }) { mut v =>
+        if s.open != 0 { s.crumbs(mut v) }
+        let slim = s.vw < 1040.0
+        for t in 0..5u64 {
+            if s.open != 0 { break }
+            let sum: u64 = 0
+            for r in s.rows { if t == 0 || t == kind_tab(r.kind) { sum += s.share(r, t) } }
+            let on = s.tab == t
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center), color: .Some(rgb(if on { TEXT } else { MUTED }))
+                bg: .Some(if on { rgb(0x45161c) } else { ui.Color.clear() }), hover_bg: .Some(rgb(0x2b1114)), pressed_bg: .Some(rgb(0x45161c)), radius: 8.0
+                pad: ui.Insets.xy(12.0, 6.0)
+            })
+            v.row_ix(t, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.button_box("tab", if slim { tab_name(t) } else { "${tab_name(t)}  ${size_text(sum)}" }, .Hug, .Fixed { pt: 30.0 }, st, Msg.Tab(t))
+                if on { v.describe(ui.SELECTED, "") }
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if s.phase is .Idle {
+            if s.picked() > 0 { quiet_button(mut v, "clear", if slim { "Clear" } else { "Clear selection" }, Msg.Clear) }
+            if !s.rows.is_empty() { quiet_button(mut v, "all", if s.tab == 0 { "Select all but worktrees" } else { "Select all unlocked here" }, Msg.All) }
+        }
+    }
+}
+
+/// The way back out of a worktree.
+fn App.crumbs(s: App, mut v: ui.View<Msg>) {
+    quiet_button(mut v, "back", "‹ All worktrees", Msg.Back)
+    if s.row_at(s.open - 1) is .Some(i) {
+        let font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        v.text("open", fit(mut v, s.rows[i].title, s.vw * 0.36, font), v.style(ui.Style { color: .Some(rgb(TEXT)), font, pad: ui.Insets.xy(10.0, 0.0) }))
+    }
+}
+
+fn App.list(s: App, mut v: ui.View<Msg>) {
+    let w = s.vw - SIDE * 2.0
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 12.0, clip_children: true })
+    v.col("listbox", ui.Box { h: .Fill, style: st }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            if s.tab == 0 && s.open == 0 { for c in s.cells { if c.id == GROUP { s.group_row(mut v, c, w) } } }
+            for r in s.rows { if s.open == r.ix + 1 { s.row(mut v, r, w) } }
+            for r in s.rows { if s.listed(r) && s.open != r.ix + 1 { s.row(mut v, r, w) } }
+        }
+    }
+}
+
+/// All worktrees as one row that opens them.
+fn App.group_row(s: App, mut v: ui.View<Msg>, c: Cell, w: f32) {
+    v.stack("group", ui.Box { h: .Fixed { pt: ROW_H } }) { mut v =>
+        let mid = ROW_H * 0.5
+        if s.hover == GROUP { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: rgb(0x211012) }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(16.0, ROW_H - 1.0, w - 32.0, 1.0), fill: rgb(0x271113) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(46.0, mid - 14.0, 3.0, 28.0), fill: rgb(kind_rgb(.Worktree)), radius: 1.5 })
+        let n: u64 = 0
+        let shut: u64 = 0
+        for r in s.rows { if r.kind is .Worktree && !r.nested { n += 1; if r.lock != "" { shut += 1 } } }
+        let small = ui.Font.sized(11.5, ui.FACE_REGULAR)
+        let _ = v.paint_text("Worktrees", ui.PaintText { at: ui.Rect.new(60.0, mid - 17.0, 300.0, 17.0), color: rgb(TEXT), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+        let _ = v.paint_text(if w < 860.0 { "${n} of them" } else { "${n} of them, with everything inside" }, ui.PaintText { at: ui.Rect.new(60.0, mid + 2.0, 400.0, 15.0), color: rgb(FAINT), font: small })
+        let status = if c.picked > 0 { "${size_text(c.picked)} picked" } else { "${n - shut} can go, ${shut} locked" }
+        let _ = v.paint_text(status, ui.PaintText { at: ui.Rect.new(w - 498.0, mid - 8.0, 252.0, 16.0), color: rgb(MUTED), font: small })
+        let _ = v.paint_text(size_text(c.bytes), ui.PaintText { at: ui.Rect.new(w - 144.0, mid - 9.0, 100.0, 18.0), color: rgb(TEXT), font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Right) })
+        let _ = v.paint_text("›", ui.PaintText { at: ui.Rect.new(w - 34.0, mid - 12.0, 18.0, 22.0), color: rgb(TEXT), font: ui.Font.aligned(18.0, ui.FACE_MEDIUM, .Center) })
+        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), radius: 6.0 })
+        v.button_box("open", "Look inside ${n} worktrees, ${size_text(c.bytes)}", .Fill, .Fill, hit, Msg.Group)
+    }
+    v.on_input({ move e => match e.kind {
+        .Move => if s.hover == GROUP { .Pass } else { .Send(Msg.Hover(GROUP)) }
+        _ => .Pass
+    } })
+}
+
+fn App.row(s: App, mut v: ui.View<Msg>, r: Row, w: f32) {
+    let on = s.sel[r.ix]
+    let inside = !on && s.covered(r.ix)
+    let free = r.free()
+    v.stack_ix(r.ix, ui.Box { h: .Fixed { pt: ROW_H } }) { mut v =>
+        if on {
+            v.image("smear", ui.Size { w, h: ROW_H }, picture(3))
+            v.decorative()
+        }
+        v.stack("face", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let mid = ROW_H * 0.5
+        if s.hover == r.ix + 1 && !on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: rgb(0x211012) }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(16.0, ROW_H - 1.0, w - 32.0, 1.0), fill: rgb(0x271113) })
+        // Checkbox, or a lock where there is nothing to choose.
+        let tick = ui.Rect.new(16.0, mid - 8.0, 16.0, 16.0)
+        if free {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: tick, fill: if on || inside { rgb(if on { BLOOD } else { 0x5c0f1c }) } else { ui.Color.clear() }, radius: 4.5
+                border_w: if on || inside { 0.0 } else { 1.5 }, border_color: rgb(0x8f7a70)
+            })
+            if on || inside { let _ = v.paint_text("✓", ui.PaintText { at: tick, color: rgb(0xffffff), font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center) }) }
+        } else if r.lock != "" {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.5, mid - 1.5, 11.0, 8.0), fill: rgb(FAINT), radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(20.5, mid - 7.0, 7.0, 9.0), fill: ui.Color.clear(), radius: 3.5, border_w: 1.5, border_color: rgb(FAINT) })
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(46.0, mid - 14.0, 3.0, 28.0), fill: rgb(kind_rgb(r.kind)).with_alpha(if r.lock == "" { 1.0 } else { 0.45 }), radius: 1.5 })
+        let status_x = w - 498.0
+        let opens = s.tab == 1 && s.open == 0 && s.has_inside(r.ix)
+        let ink = rgb(if r.lock == "" { TEXT } else { MUTED })
+        let bold = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        let small = ui.Font.sized(11.5, ui.FACE_REGULAR)
+        // Small print has to stand out from the smear.
+        let faint = rgb(if on { 0xe6cfc2 } else { FAINT })
+        let name = s.name(r)
+        let what = if s.open == r.ix + 1 { "The whole worktree" } else { r.what.clone() }
+        let title = fit(mut v, name, status_x - 76.0, bold)
+        let _ = v.paint_text(title, ui.PaintText { at: ui.Rect.new(60.0, mid - 17.0, status_x - 72.0, 17.0), color: ink, font: bold })
+        let used = v.measure_text(title, bold) + 8.0
+        if status_x - 72.0 - used > 90.0 {
+            let _ = v.paint_text(fit(mut v, what, status_x - 72.0 - used, small), ui.PaintText { at: ui.Rect.new(60.0 + used, mid - 15.5, status_x - 72.0 - used, 15.0), color: faint, font: small })
+        }
+        let _ = v.paint_text(fit_end(mut v, r.place, status_x - 76.0, small), ui.PaintText { at: ui.Rect.new(60.0, mid + 2.0, status_x - 72.0, 15.0), color: faint, font: small })
+        let status = if !r.checked { "Checking" } else if r.lock != "" { r.lock.clone() } else { r.note.clone() }
+        let _ = v.paint_text(fit(mut v, status, 250.0, small), ui.PaintText { at: ui.Rect.new(status_x, mid - 8.0, 252.0, 16.0), color: if r.lock == "" && r.checked { rgb(WARN) } else if on { faint } else { rgb(MUTED) }, font: small })
+        let _ = v.paint_text(r.age, ui.PaintText { at: ui.Rect.new(w - 236.0, mid - 8.0, 100.0, 16.0), color: if on { faint } else { rgb(MUTED) }, font: small })
+        let _ = v.paint_text(size_text(r.size), ui.PaintText { at: ui.Rect.new(w - 144.0, mid - 9.0, 100.0, 18.0), color: ink, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Right) })
+        if opens { let _ = v.paint_text("›", ui.PaintText { at: ui.Rect.new(w - 34.0, mid - 12.0, 18.0, 22.0), color: rgb(TEXT), font: ui.Font.aligned(18.0, ui.FACE_MEDIUM, .Center) }) }
+        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), radius: 6.0 })
+        let label = "${name}, ${what}, ${size_text(r.size)}${if r.lock != "" { ", locked: ${r.lock}" } else if r.note != "" { ", ${r.note}" } else { "" }}"
+        v.button_box("pick", label, .Fill, .Fill, hit, Msg.Toggle(r.ix))
+        v.describe_switch(on)
+        if opens {
+            v.row("more", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                let st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x45161c)), font: ui.Font.sized(0.0, 0u8), radius: 7.0
+                })
+                v.button_box("in", "Look inside ${name}", .Fixed { pt: 34.0 }, .Fixed { pt: 34.0 }, st, Msg.Inside(r.ix))
+                v.spacer("end", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+            }
+        }
+        }
+    }
+    let me = r.ix + 1
+    v.on_input({ move e => match e.kind {
+        .Move => if s.hover == me { .Pass } else { .Send(Msg.Hover(me)) }
+        _ => .Pass
+    } })
+}
+
+fn App.foot(s: App, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: SIDE, top: 0.0, right: SIDE, bottom: 0.0 } })
+    v.row("foot", ui.Box { h: .Fixed { pt: FOOT_H }, align: .Center, gap: 12.0, style: pad }) { mut v =>
+        let big = v.style(ui.Style { color: .Some(rgb(TEXT)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+        let dim = v.style(ui.Style { color: .Some(rgb(MUTED)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+        let n = s.picked()
+        if n > 0 {
+            v.text("n", "${plural(n, "item", "items")} selected, ${size_text(s.picked_bytes())}", big)
+        } else if s.phase is .Idle && s.deleted + s.kept > 0 {
+            if s.deleted > 0 { v.text("moved", "Deleted ${size_text(s.freed)}", big) }
+            let rest = if s.kept == 1 { "Kept ${s.kept_why}" } else if s.kept > 1 { "Kept ${s.kept} items, such as ${s.kept_why}" } else { "" }
+            v.text("rest", rest, dim)
+        } else {
+            v.text("none", if s.phase is .Idle { "Pick blocks above or rows in the list" } else if s.phase is .Removing { "Each one is checked again right before it goes" } else { "You can pick things once the checks are done" }, dim)
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if n == 1 { quiet_button(mut v, "reveal", if std.os.linux() { "Show in Files" } else { "Show in Finder" }, Msg.Reveal(0)) }
+        red_button(mut v, "go", "Delete…", n > 0 && s.phase is .Idle, Msg.Ask)
+    }
+}
+
+/// The command that shows a folder in the file manager. Linux has no common way to select it, so its parent opens.
+fn reveal(path: str) -> Vec<str> {
+    if std.os.linux() { ["xdg-open", (std.path.parent(path) ?? "/").clone()] } else { ["/usr/bin/open", "-R", path.clone()] }
+}
+
+/// The confirmation, naming every folder that goes.
+fn App.confirm(s: App, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.66)) })
+    let n = s.picked()
+    let trees: u64 = 0
+    for r in s.rows { if s.sel[r.ix] && r.kind is .Worktree { trees += 1 } }
+    let list_h = (n.to_f32() * 40.0).min((s.vh - 330.0).max(80.0)).min(360.0)
+    v.stack("ask", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.rect("back", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(Msg.Cancel)
+        v.decorative()
+        v.col("mid", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("line", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let box = v.style(ui.Style {
+                    overlay: true, blocks_input: true, bg: .Some(rgb(0x170a0c)), radius: 14.0, border_w: 1.0, border: .Some(rgb(0x5a1a22)), pad: ui.Insets.all(22.0)
+                    shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.5
+                })
+                v.col("box", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 14.0, style: box }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, Msg.Cancel)
+                    let head = v.style(ui.Style { color: .Some(rgb(TEXT)), font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+                    let dim = v.style(ui.Style { color: .Some(rgb(MUTED)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                    v.text("head", "Delete ${plural(n, "item", "items")} for good?", head)
+                    v.text("size", "${size_text(s.picked_bytes())} in all. This skips the Trash and can't be undone.", dim)
+                    if trees > 0 { v.text("trees", "${plural(trees, "worktree is", "worktrees are")} also removed from git. Branches and their commits stay.", dim) }
+                    v.col("listbox", ui.Box { h: .Fixed { pt: list_h }, style: v.style(ui.Style { bg: .Some(rgb(0x0c0506)), radius: 8.0, clip_children: true }) }) { mut v =>
+                        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                            for r in s.rows {
+                                if !s.sel[r.ix] { continue }
+                                v.stack_ix(r.ix, ui.Box { h: .Fixed { pt: 40.0 } }) { mut v =>
+                                    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(12.0, 10.0, 3.0, 20.0), fill: rgb(kind_rgb(r.kind)), radius: 1.5 })
+                                    let room: f32 = if r.note == "" { 440.0 } else { 220.0 }
+                                    let _ = v.paint_text(fit_end(mut v, r.place, room, small), ui.PaintText { at: ui.Rect.new(26.0, 12.0, room + 8.0, 16.0), color: rgb(TEXT), font: small })
+                                    if r.note != "" { let _ = v.paint_text(fit(mut v, r.note, 232.0, small), ui.PaintText { at: ui.Rect.new(262.0, 12.0, 234.0, 16.0), color: rgb(WARN), font: small }) }
+                                    let _ = v.paint_text(size_text(r.size), ui.PaintText { at: ui.Rect.new(484.0, 12.0, 80.0, 16.0), color: rgb(MUTED), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Right) })
+                                    v.text_box("read", "${r.place}, ${size_text(r.size)}, ${r.note}", .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), color: .Some(ui.Color.clear()) }))
+                                }
+                            }
+                        }
+                    }
+                    v.row("keys", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                        quiet_button(mut v, "no", "Cancel", Msg.Cancel)
+                        red_button(mut v, "yes", "Delete for good", true, Msg.Confirm)
+                    }
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Picks or unpicks an item, if it can go.
+fn App.toggle(mut s: App, ix: u64) {
+    if !(s.phase is .Idle) { return }
+    if s.row_at(ix) is .Some(i) { if s.rows[i].free() { s.sel[ix] = !s.sel[ix]; s.place(From.Middle); if s.sel[ix] { s.stab(ix + 1) } } }
+}
+
+/// Goes into the block with id `through`, so it grows to fill the map.
+fn App.look(mut s: App, tab: u64, open: u64, through: u64) {
+    let from = s.map_rect()
+    for c in s.cells { if c.id == through { from = c.at } }
+    s.tab = tab
+    s.open = open
+    s.hover = 0
+    s.place(From.Into(from))
+}
+
+impl ui.App<Msg> for App {
+    fn draw(s: App, mut v: ui.View<Msg>) {
+        v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(BG)) }) }) { mut v =>
+            v.key(.Escape, ui.Mods {}, Msg.Back)
+            v.image("drips", ui.Size { w: s.vw, h: HEAD_H }, picture(2))
+            v.decorative()
+            v.col("page", ui.Box { h: .Fill }) { mut v =>
+                s.head(mut v)
+                let pad = v.style(ui.Style { pad: ui.Insets { left: SIDE, top: 0.0, right: SIDE, bottom: 0.0 } })
+                v.col("body", ui.Box { h: .Fill, style: pad }) { mut v =>
+                    s.map(mut v)
+                    s.info(mut v)
+                    s.tabs(mut v)
+                    s.list(mut v)
+                }
+                s.foot(mut v)
+            }
+            if s.ask { s.confirm(mut v) }
+        }
+    }
+
+    fn on(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let _ = cmds
+        match msg {
+            .Toggle(ix) => s.toggle(ix)
+            .Press(id) => {
+                if id == GROUP { s.look(1, 0, id); return }
+                for c in s.cells { if c.id == id && c.opens { s.look(1, id, id); return } }
+                s.toggle(id - 1)
+            }
+            .Group => s.look(1, 0, GROUP)
+            .Inside(ix) => s.look(1, ix + 1, ix + 1)
+            .Back => {
+                if s.ask { s.ask = false } else if s.open != 0 { let was = s.open; s.open = 0; s.hover = 0; s.place(From.OutOf(was)) }
+                else if s.tab != 0 { s.tab = 0; s.hover = 0; s.place(From.OutOf(GROUP)) }
+            }
+            .Hover(h) => {
+                s.hover = h
+                s.rev += 1
+                // The list is below the map, so the eyes look down at it.
+                s.watching = h != 0
+                if h != 0 { s.aim = Spot { x: s.vw * 0.5, y: s.vh } }
+                s.moving = true
+            }
+            .Gaze(x, y) => {
+                s.hover = s.block_at(x, y)
+                s.aim = Spot { x, y }
+                s.watching = true
+                s.moving = true
+            }
+            .Tab(t) => {
+                let was = s.tab
+                s.tab = t
+                s.open = 0
+                s.hover = 0
+                s.place(if was == 1 && t == 0 { From.OutOf(GROUP) } else { From.Middle })
+            }
+            .All => { for r in s.rows { if r.free() && s.listed(r) { s.sel[r.ix] = true } }; s.place(From.Middle) }
+            .Clear => { for i in 0..s.sel.len() { s.sel[i] = false }; s.place(From.Middle) }
+            .Ask => if s.picked() > 0 && s.phase is .Idle { s.ask = true; s.hover = 0 }
+            .Cancel => s.ask = false
+            .Confirm => {
+                if !s.ask || !(s.phase is .Idle) { return }
+                s.ask = false
+                let picks: Vec<u64> = []
+                s.doomed = s.sel.clone()
+                for i in 0..s.sel.len() { if s.sel[i] { picks.push(i); s.sel[i] = false } }
+                s.place(From.Middle)
+                s.phase = .Removing
+                s.done = 0
+                s.todo = picks.len()
+                s.send.push(Cmd.Remove { picks })
+            }
+            .Rescan => if s.phase is .Idle {
+                s.sel.clear()
+                s.doomed.clear()
+                s.rows.clear()
+                s.parents.clear()
+                s.owns.clear()
+                s.cells.clear()
+                s.bled.clear()
+                s.open = 0
+                s.hover = 0
+                s.files = 0
+                s.phase = .Scanning
+                s.send.push(Cmd.Rescan)
+            }
+            .Reveal(_) => for r in s.rows { if s.sel[r.ix] { s.send.push(Cmd.Open { args: reveal(r.path) }); return } }
+            .Nothing => ()
+        }
+    }
+}

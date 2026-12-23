@@ -1,0 +1,47 @@
+namespace bloodlet
+
+fn what(r: Option<Rule>) -> str { if r is .Some(x) { x.what.clone() } else { "-" } }
+
+test "a common name needs its project file" {
+    assert what(match_child("target", 0)) == "-"
+    assert what(match_child("target", evidence("Cargo.toml"))) == "Rust build"
+    assert what(match_child("node_modules", 0)) == "-"
+    assert what(match_child("node_modules", evidence("package.json"))) == "npm packages"
+    assert what(match_child("src", evidence("package.json") | evidence("Cargo.toml"))) == "-"
+}
+
+test "dist is only offered when git ignores it" {
+    let .Some(r) = match_child("dist", evidence("package.json")) else { assert false; return }
+    assert r.ask_git
+    let .Some(n) = match_child("node_modules", evidence("package.json")) else { assert false; return }
+    assert !n.ask_git
+}
+
+test "home folder places" {
+    assert what(match_home(".cargo/registry")) == "Cargo downloads"
+    assert what(match_home(".cargo/bin")) == "-"
+    assert !skip_home("Library/Caches")
+    assert skip_home("Library/Mail")
+    assert skip_home("Library/Caches/com.apple.Safari")
+    assert skip_home(".Trash")
+    assert skip_home(".local/share/Trash")
+    assert what(match_home(".cache/go-build")) == "Go build cache"
+    assert !skip_home("code")
+}
+
+test "env files that matter" {
+    assert is_env_file(".env")
+    assert is_env_file(".env.local")
+    assert !is_env_file(".env.example")
+    assert !is_env_file(".environment")
+}
+
+test "a worktree is told apart from a submodule" {
+    assert worktree_gitdir("gitdir: /r/app/.git/worktrees/feat\n", "/w/feat") == .Some("/r/app/.git/worktrees/feat")
+    assert worktree_gitdir("gitdir: ../app/.git/worktrees/feat\n", "/w/feat") == .Some("/w/app/.git/worktrees/feat")
+    assert worktree_gitdir("gitdir: ../.git/modules/lib\n", "/r/app/lib") == .None
+    assert worktree_gitdir("hello", "/r") == .None
+    assert common_dir("/r/app/.git/worktrees/feat") == "/r/app/.git"
+    assert repo_name("/r/app/.git") == "app"
+    assert repo_name("/r/app.git") == "app"
+}

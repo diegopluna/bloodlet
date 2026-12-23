@@ -1,0 +1,433 @@
+/// Walks a folder tree on every core, reading names, sizes and dates only. It never opens a file's contents, apart from
+/// the one-line `.git` file that marks a worktree.
+namespace bloodlet
+
+const CHUNK: u64 = 65536
+const DATALESS: u32 = 0x4000_0000
+const FLUSH_EVERY: u64 = 128
+
+pub struct Item {
+    kind: Kind
+    what: str
+    back: str
+    ask_git: bool
+    path: str
+    dev: u64
+    ino: u64
+    /// The worktree this sits in: its position plus one, or 0.
+    parent: u32
+    /// Disk space that removing this alone gives back.
+    own: u64 = 0
+    /// Space in files that are also linked from somewhere else, so removing this alone doesn't free it.
+    shared: u64 = 0
+    files: u64 = 0
+    /// Newest change inside, in seconds since 1970.
+    newest: i64 = 0
+    has_repo: bool = false
+    has_env: bool = false
+    gitdir: str = ""
+    checked: bool = false
+    /// Why this can't be removed; empty when it can.
+    lock: str = ""
+    /// Something worth knowing before removing it.
+    note: str = ""
+    branch: str = ""
+    /// Set once git says a folder with a common name isn't ignored, so it isn't build output after all.
+    dropped: bool = false
+    removed: bool = false
+}
+
+@derive(Copy)
+struct Link { owner: u32, nlink: u32, dev: u64, ino: u64, bytes: u64 }
+
+@derive(Copy)
+struct Tally { owner: u32, bytes: u64, files: u64, newest: i64, env: bool }
+
+pub struct Board {
+    items: Vec<Item> = []
+    links: Vec<Link> = []
+    dirs: u64 = 0
+    files: u64 = 0
+    bytes: u64 = 0
+    unreadable: u64 = 0
+    at: str = ""
+    phase: Phase = .Scanning
+    /// Items checked or removed so far in this phase, and how many there are.
+    done: u64 = 0
+    todo: u64 = 0
+    log: Vec<Outcome> = []
+    scan_ms: u64 = 0
+    error: str = ""
+}
+
+@derive(Copy, Eq)
+enum Mode { Open, Tree, Leaf, LeafRepos }
+
+struct Job {
+    path: str
+    owner: u32
+    mode: Mode
+    /// This folder is the item itself, not something inside it.
+    top: bool
+    in_repo: bool
+    in_tool: bool
+    in_plugin: bool
+    near_home: bool
+    dev: u64
+    ino: u64
+}
+
+@derive(Copy)
+struct Sub { off: u64, len: u64, dev: u64, ino: u64, mtime: i64 }
+
+struct Scratch {
+    buf: std.bytes.Bytes
+    names: std.bytes.Bytes
+    subs: Vec<Sub>
+    tallies: Vec<Tally>
+    links: Vec<Link>
+    stack: Vec<Job>
+    dirs: u64 = 0
+    files: u64 = 0
+    bytes: u64 = 0
+    unreadable: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Scanning, Checking, Idle, Removing }
+
+/// What happened to one item that was asked to go.
+pub struct Outcome { path: str, ok: bool, why: str = "", bytes: u64 = 0 }
+
+/// State shared by the window and the threads doing the work.
+pub struct Engine {
+    board: std.sync.Mutex<Board>
+    stop: std.sync.Atomic<u32>
+    home: str
+    root: str
+    workers: u64
+}
+
+struct Walk {
+    jobs: std.sync.Channel<Job>
+    pending: std.sync.Atomic<u64>
+}
+
+fn lift<T>(o: Option<T>) -> bool { o is .Some(_) }
+
+fn rel_to(home: str, path: str) -> str {
+    if home != "" && path.len() > home.len() + 1 && path.starts_with(home) && path.byte(home.len()) == 47 {
+        path[home.len() + 1..path.len()].clone()
+    } else { "" }
+}
+
+fn Board.add(mut b: Board, move it: Item) -> u32 {
+    b.items.push(move it)
+    b.items.len().to_u32()
+}
+
+/// Marks an item and everything around it as holding another git repository.
+fn Board.mark_repo(mut b: Board, owner: u32) {
+    let at = owner
+    while at != 0 {
+        b.items[at.to_u64() - 1].has_repo = true
+        at = b.items[at.to_u64() - 1].parent
+    }
+}
+
+fn flush(s: Engine, at: str, mut w: Scratch) {
+    s.board.with { mut b =>
+        for t in w.tallies {
+            let ix = t.owner.to_u64() - 1
+            b.items[ix].own += t.bytes
+            b.items[ix].files += t.files
+            if t.newest > b.items[ix].newest { b.items[ix].newest = t.newest }
+            if t.env { b.items[ix].has_env = true }
+        }
+        for l in w.links { b.links.push(l) }
+        b.dirs += w.dirs
+        b.files += w.files
+        b.bytes += w.bytes
+        b.unreadable += w.unreadable
+        if at != "" { b.at = at.clone() }
+    }
+    w.tallies.clear()
+    w.links.clear()
+    w.dirs = 0
+    w.files = 0
+    w.bytes = 0
+    w.unreadable = 0
+}
+
+fn new_item(r: Rule, path: str, dev: u64, ino: u64, parent: u32, mtime: i64) -> Item {
+    Item { kind: r.kind, what: r.what.clone(), back: r.back.clone(), ask_git: r.ask_git, path: path.clone(), dev, ino, parent, newest: mtime }
+}
+
+fn mode_of(r: Rule) -> Mode {
+    if r.kind is .Worktree { .Tree } else if r.repos_ok { .LeafRepos } else { .Leaf }
+}
+
+/// One thing in a folder, the same for macOS and Linux.
+@derive(Copy)
+struct Entry { dir: bool, away: bool, dev: u64, ino: u64, nlink: u32, mtime: i64, bytes: u64 }
+
+/// What a folder's own files add up to, and the project files among them.
+struct Seen { ev: u32 = 0, bytes: u64 = 0, files: u64 = 0, newest: i64 = 0 }
+
+fn is_dot_git(name: [u8]) -> bool { name.len == 4 && name[0] == '.' && name[1] == 'g' && name[2] == 'i' && name[3] == 't' }
+
+/// Counts a file, or queues a folder.
+fn Seen.take(mut seen: Seen, job: Job, name: [u8], e: Entry, mut names: std.bytes.Bytes, mut subs: Vec<Sub>, mut links: Vec<Link>) {
+    if e.dir {
+        if is_dot_git(name) {
+            seen.ev = seen.ev | HAS_GIT_DIR
+            if job.owner == 0 { return }
+        }
+        // Other volumes, and iCloud folders that listing would download, are left alone.
+        if e.dev != job.dev || e.away { return }
+        subs.push(Sub { off: names.len(), len: name.len, dev: e.dev, ino: e.ino, mtime: e.mtime })
+        names.push_bytes(name)
+        return
+    }
+    seen.files += 1
+    if e.mtime > seen.newest { seen.newest = e.mtime }
+    if e.nlink > 1 && job.owner != 0 {
+        links.push(Link { owner: job.owner, nlink: e.nlink, dev: e.dev, ino: e.ino, bytes: e.bytes })
+    } else { seen.bytes += e.bytes }
+    if is_dot_git(name) { seen.ev = seen.ev | HAS_GIT_FILE }
+    else if (job.mode is .Open || job.mode is .Tree || job.top) && name.len < 64 {
+        seen.ev = seen.ev | evidence(std.text.from_utf8_lossy(name))
+    }
+}
+
+/// Reads a folder's entries on macOS, which hands them over with their sizes and dates.
+fn list_mac(dir: std.os.DirFd, job: Job, mut seen: Seen, mut w: Scratch) needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    loop {
+        let n = walk.bulk_read_dir_chunk(dir, walk.BulkWant.Metadata, mut w.buf, CHUNK)?
+        if n <= 0 { return }
+        let raw = w.buf.view_of()
+        let at: u64 = 0
+        for _i in 0..n.to_u64() {
+            match walk.bulk_decode_rec(raw, at, job.dev) {
+                walk.BulkRec.DotSkip { rec_end } => { at = rec_end }
+                walk.BulkRec.Malformed { rec_end } => { at = rec_end }
+                walk.BulkRec.Truncated => { break }
+                walk.BulkRec.Entry { rec_end, noff, raw_len, entry_err, objtype, st_fl, dev, ino, nlink, mtime_sec, dsize, .. } => {
+                    at = rec_end
+                    if entry_err != 0 { w.unreadable += 1; continue }
+                    if objtype != 1 && objtype != 2 { continue }
+                    let e = Entry { dir: objtype == 2, away: (st_fl & DATALESS) != 0, dev, ino, nlink, mtime: mtime_sec, bytes: dsize }
+                    seen.take(job, raw[noff..noff + raw_len], e, mut w.names, mut w.subs, mut w.links)
+                }
+            }
+        }
+    }
+}
+
+/// Don't follow links, and don't wake up automounts.
+const STATX_FLAGS: i32 = 0x900
+const STATX_BASIC: u32 = 0x7ff
+
+/// Reads a folder's entries on Linux, asking for each one's size and date.
+fn list_linux(dir: std.os.DirFd, job: Job, mut seen: Seen, mut w: Scratch) needs { std.os.Libc } fails { std.os.Errno } {
+    let cur = std.os.DirCursor.new()
+    let st: std.os.StatxBuf = std.os.StatxBuf {
+        mask: 0, blksize: 0, attributes: 0, nlink: 0, uid: 0, gid: 0, mode: 0, pad0: 0
+        ino: 0, size: 0, blocks: 0, attributes_mask: 0, atime_sec: 0, atime_nsec: 0, atime_pad: 0, btime_sec: 0
+        btime_nsec: 0, btime_pad: 0, ctime_sec: 0, ctime_nsec: 0, ctime_pad: 0, mtime_sec: 0, mtime_nsec: 0, mtime_pad: 0
+        rdev_major: 0, rdev_minor: 0, dev_major: 0, dev_minor: 0
+        spare: [0; 14]
+    }
+    loop {
+        let got = cur.next(dir, mut w.buf, CHUNK)?
+        let .Some(d) = got else { return }
+        // Links, sockets and devices take no space worth counting. 0 means the disk won't say what it is.
+        if d.dtype != 0 && d.dtype != 4 && d.dtype != 8 { continue }
+        let ok = try { dir.statx_in(w.buf, d.name_off, d.name_len, STATX_FLAGS, STATX_BASIC, mut st)?; true } catch { std.os.Errno { .. } => false }
+        if !ok { w.unreadable += 1; continue }
+        let kind = st.mode & 0xF000
+        if kind != 0x4000 && kind != 0x8000 { continue }
+        let e = Entry { dir: kind == 0x4000, away: false, dev: st.dev(), ino: st.ino, nlink: st.nlink, mtime: st.mtime_sec, bytes: st.blocks * 512 }
+        seen.take(job, w.buf.view_of()[d.name_off..d.name_off + d.name_len], e, mut w.names, mut w.subs, mut w.links)
+    }
+}
+
+/// Reads one folder: tallies its files, spots what it is and queues the folders inside.
+fn visit(s: Engine, move job: Job, mut w: Scratch) needs { std.os.Libc, walk.DarwinBulkSys, std.sys.Fs } fails { std.os.Errno } {
+    w.names.clear()
+    w.subs.clear()
+    let dir = std.os.DirFd.open_dir_nofollow(job.path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let links_from = w.links.len()
+    let seen = Seen {}
+    if std.os.linux() { list_linux(dir, job, mut seen, mut w)? } else { list_mac(dir, job, mut seen, mut w)? }
+    let Seen { ev, bytes, files, newest } = seen
+    w.dirs += 1
+    w.files += files
+    w.bytes += bytes
+
+    let owner = job.owner
+    let mode = job.mode
+    let is_home = job.path == s.home
+    let in_repo = job.in_repo || (!is_home && (ev & (HAS_GIT_FILE | HAS_GIT_DIR)) != 0)
+    let allowed = !job.in_tool || (in_repo && !job.in_plugin)
+
+    // A repository inside something offered for removal would go with it, so that item gets locked.
+    if owner != 0 && !job.top && !(mode is .LeafRepos) && (ev & (HAS_GIT_FILE | HAS_GIT_DIR)) != 0 {
+        s.board.with { mut b => b.mark_repo(owner) }
+    }
+    if mode is .Open || mode is .Tree {
+        let found: Option<Item> = .None
+        if (ev & HAS_GIT_FILE) != 0 && !is_home {
+            let text = std.sys.Fs.read_text(std.path.join(job.path, ".git")) ?? ""
+            if worktree_gitdir(text, job.path) is .Some(gd) {
+                let it = new_item(worktree_rule(), job.path, job.dev, job.ino, owner, newest)
+                it.gitdir = gd
+                found = .Some(move it)
+            }
+        } else if (ev & HAS_VENV_CFG) != 0 && allowed && !is_home {
+            found = .Some(new_item(venv_rule(), job.path, job.dev, job.ino, owner, newest))
+        }
+        if move found is .Some(it) {
+            mode = if it.kind is .Worktree { .Tree } else { .Leaf }
+            owner = s.board.with { mut b => b.add(move it) }
+            // Links seen above belong to the item this folder turned out to be.
+            for i in links_from..w.links.len() { w.links[i].owner = owner }
+        }
+    }
+    if owner != 0 { w.tallies.push(Tally { owner, bytes, files, newest, env: mode is .Tree && (ev & HAS_ENV_FILE) != 0 }) }
+
+    for sub in w.subs {
+        let name: str = std.text.from_utf8_slice(w.names.view_of()[sub.off..sub.off + sub.len]) ?? ""
+        if name == "" { w.unreadable += 1; continue }
+        let path = if job.path == "/" { "/${name}" } else { "${job.path}/${name}" }
+        let next = Job {
+            path: move path, owner, mode, top: false, in_repo, in_tool: job.in_tool, in_plugin: job.in_plugin
+            near_home: false, dev: sub.dev, ino: sub.ino
+        }
+        if mode is .Open || mode is .Tree {
+            if is_bundle(name) && !(mode is .Tree) { continue }
+            let rule: Option<Rule> = .None
+            if is_home || job.near_home {
+                let rel = rel_to(s.home, next.path)
+                if skip_home(rel) && !lift(match_home(rel)) { continue }
+                rule = match_home(rel)
+                if is_home && is_tool_home(rel) { next.in_tool = true }
+                next.near_home = leads_to_cache(rel)
+            }
+            if next.in_tool && is_plugin_dir(name) { next.in_plugin = true }
+            if rule is .None && allowed { rule = match_child(name, ev) }
+            if rule is .Some(r) {
+                next.mode = mode_of(r)
+                next.top = true
+                next.owner = s.board.with { mut b => b.add(new_item(r, next.path, sub.dev, sub.ino, owner, sub.mtime)) }
+            }
+        }
+        w.stack.push(move next)
+    }
+}
+
+fn work(s: Engine, k: Walk) needs { std.os.Libc, walk.DarwinBulkSys, std.sys.Fs } {
+    let w = Scratch { buf: std.bytes.Bytes.zeroed(CHUNK), names: std.bytes.Bytes.new(), subs: [], tallies: [], links: [], stack: [] }
+    let since: u64 = 0
+    loop {
+        let job: Job = if w.stack.is_empty() {
+            flush(s, "", mut w)
+            try { k.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }
+        } else { try { w.stack.pop()? } catch { std.NotFound { .. } => { continue } } }
+        let before = w.stack.len()
+        if s.stop.load(std.sync.Ordering.Relaxed) == 0 {
+            since += 1
+            if since >= FLUSH_EVERY {
+                since = 0
+                flush(s, job.path, mut w)
+            }
+            try { visit(s, move job, mut w)? } catch { std.os.Errno { .. } => { w.unreadable += 1 } }
+        }
+        let added = w.stack.len() - before
+        if added > 0 { let _ = k.pending.fetch_add(added, std.sync.Ordering.AcqRel) }
+        // Hand work to idle threads.
+        while w.stack.len() > 1 && k.jobs.len() < s.workers {
+            let give = try { w.stack.pop()? } catch { std.NotFound { .. } => { break } }
+            let _ = k.jobs.try_send(move give)
+        }
+        if k.pending.fetch_sub(1, std.sync.Ordering.AcqRel) == 1 { k.jobs.close() }
+    }
+}
+
+pub fn Engine.new(home: str, root: str, workers: u64) -> Engine {
+    Engine { board: std.sync.Mutex.new(Board {}), stop: std.sync.Atomic.new(0u32), home: home.clone(), root: root.clone(), workers }
+}
+
+pub fn Engine.close(move e: Engine) {
+    let Engine { board, .. } = move e
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+/// Splits linked files into space an item gives back and space it only shares.
+fn settle_links(mut b: Board) {
+    b.links.sort_unstable_by(|x, y| {
+        if x.owner != y.owner { return if x.owner < y.owner { .Less } else { .Greater } }
+        if x.dev != y.dev { return if x.dev < y.dev { .Less } else { .Greater } }
+        if x.ino != y.ino { return if x.ino < y.ino { .Less } else { .Greater } }
+        .Equal
+    })
+    let i: u64 = 0
+    while i < b.links.len() {
+        let l = b.links[i]
+        let seen: u64 = 0
+        while i < b.links.len() && b.links[i].owner == l.owner && b.links[i].dev == l.dev && b.links[i].ino == l.ino {
+            seen += 1
+            i += 1
+        }
+        let ix = l.owner.to_u64() - 1
+        if seen >= l.nlink.to_u64() { b.items[ix].own += l.bytes } else { b.items[ix].shared += l.bytes }
+    }
+    b.links.clear()
+}
+
+/// Scans everything under the engine's root, which must be an absolute path without symlinks.
+pub fn Engine.scan(s: Engine) needs { std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    s.board.with { mut b => b = Board {} }
+    let st = std.sys.Fs.stat(s.root)?
+    let rel = rel_to(s.home, s.root)
+    let first = Job {
+        path: s.root.clone(), owner: 0, mode: .Open, top: false, in_repo: false, in_tool: is_tool_home(rel), in_plugin: false
+        near_home: rel != "" && leads_to_cache(rel), dev: st.dev, ino: st.inode
+    }
+    let k = Walk { jobs: std.sync.Channel.unbounded<Job>(), pending: std.sync.Atomic.new(1u64) }
+    let _ = k.jobs.try_send(move first)
+    let _ = std.tasks.run_workers<u8>(s.workers, |_k: u64| -> u8 { work(s, k); 0u8 })
+    let Walk { jobs, .. } = move k
+    std.sync.Channel.release(move jobs)
+    s.board.with { mut b =>
+        settle_links(mut b)
+        b.scan_ms = (std.perf.now_ns() - began) / 1000000
+        b.at = ""
+    }
+}
+
+/// What removing each item gives back, including everything found inside it.
+pub fn totals(items: [Item]) -> Vec<u64> {
+    let sums: Vec<u64> = []
+    for it in items { sums.push(if it.removed { 0 } else { it.own }) }
+    for i in 0..items.len() {
+        if items[i].removed { continue }
+        let at = items[i].parent
+        while at != 0 {
+            sums[at.to_u64() - 1] += items[i].own
+            at = items[at.to_u64() - 1].parent
+        }
+    }
+    sums
+}
+
+pub fn is_inside(items: [Item], ix: u64, outer: u64) -> bool {
+    let at = items[ix].parent
+    while at != 0 {
+        if at.to_u64() - 1 == outer { return true }
+        at = items[at.to_u64() - 1].parent
+    }
+    false
+}

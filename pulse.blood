@@ -1,0 +1,147 @@
+/// Keeps the flesh alive: a heartbeat that spreads through it, and each kind's own way of moving.
+namespace bloodlet
+
+/// Two thumps and a rest, 0 to 1, at `t` counted in beats.
+pub fn thump(t: f32) -> f32 {
+    let p = t - t.floor()
+    let a = (p - 0.14) / 0.070
+    let b = (p - 0.40) / 0.085
+    // Quick to swell and slower to sink.
+    let up = (0.0 - a * a * (if a > 0.0 { 0.35 } else { 1.0 })).exp()
+    let down = (0.0 - b * b * (if b > 0.0 { 0.30 } else { 1.0 })).exp()
+    lo(up + down * 0.55, 1.0)
+}
+
+/// Which way the flesh faces, smoothed over whole lumps so that they swell as one. One of these covers `LUMP` pixels a side.
+@derive(Copy)
+struct Lean { x: f32, y: f32 }
+
+const LUMP: u64 = 8
+
+struct Field { w: u64 = 0, h: u64 = 0, at: Vec<Lean> = [] }
+
+fn blurred(at: Vec<Lean>, w: u64, h: u64, step: u64, along: u64, count: u64) -> Vec<Lean> {
+    let out = Vec.filled<Lean>(at.len(), Lean { x: 0.0, y: 0.0 })
+    let reach: u64 = 3
+    for i in 0..count {
+        for j in 0..along {
+            let from = if j > reach { j - reach } else { 0 }
+            let to = std.num.min(j + reach + 1, along)
+            let x: f32 = 0.0
+            let y: f32 = 0.0
+            for q in from..to {
+                let k = at[if step == 1 { i * w + q } else { q * w + i }]
+                x += k.x
+                y += k.y
+            }
+            let n = (to - from).to_f32()
+            out[if step == 1 { i * w + j } else { j * w + i }] = Lean { x: x / n, y: y / n }
+        }
+    }
+    let _ = h
+    out
+}
+
+fn Field.of(w: u64, h: u64, dots: Vec<Speck>) -> Field {
+    let fw = w / LUMP
+    let fh = h / LUMP
+    let at = Vec.filled<Lean>(fw * fh, Lean { x: 0.0, y: 0.0 })
+    for y in 0..fh {
+        for x in 0..fw {
+            let sx: f32 = 0.0
+            let sy: f32 = 0.0
+            // Every other pixel is plenty.
+            for j in 0..4u64 {
+                for i in 0..4u64 {
+                    let k = dots[(y * LUMP + j * 2) * w + x * LUMP + i * 2]
+                    sx += k.nx.to_f32() - 128.0
+                    sy += 128.0 - k.ny.to_f32()
+                }
+            }
+            at[y * fw + x] = Lean { x: sx / 2032.0, y: sy / 2032.0 }
+        }
+    }
+    for pass in 0..2u64 {
+        let _ = pass
+        at = blurred(at, fw, fh, 1, fw, fh)
+        at = blurred(at, fw, fh, fw, fh, fw)
+    }
+    Field { w: fw, h: fh, at: move at }
+}
+
+/// The lean at a spot of the picture, in its pixels.
+fn Field.lean(f: Field, x: f32, y: f32) -> Lean {
+    if f.w < 2 || f.h < 2 { return Lean { x: 0.0, y: 0.0 } }
+    let u = lo(hi(x / 8.0 - 0.5, 0.0), f.w.to_f32() - 1.01)
+    let v = lo(hi(y / 8.0 - 0.5, 0.0), f.h.to_f32() - 1.01)
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = u - i.to_f32()
+    let b = v - j.to_f32()
+    let p = f.at[j * f.w + i]
+    let q = f.at[j * f.w + i + 1]
+    let r = f.at[(j + 1) * f.w + i]
+    let s = f.at[(j + 1) * f.w + i + 1]
+    Lean { x: mixf(mixf(p.x, q.x, a), mixf(r.x, s.x, a), b), y: mixf(mixf(p.y, q.y, a), mixf(r.y, s.y, a), b) }
+}
+
+/// What the life in it does to one spot: how far it is pushed, in pixels, and how flushed it is with blood, 0 to 1.
+/// `tilt_x` and `tilt_y` rock the surface of any blood standing there.
+@derive(Copy)
+struct Stir { x: f32, y: f32, flush: f32, tilt_x: f32, tilt_y: f32 }
+
+/// `n` is the way the flesh leans at that spot.
+fn stir(sort: u64, off: f32, s: Scene, n: Lean, fx: f32, fy: f32) -> Stir {
+    if s.life <= 0.0 { return Stir { x: 0.0, y: 0.0, flush: 0.0, tilt_x: 0.0, tilt_y: 0.0 } }
+    let x = fx / s.px
+    let y = fy / s.px
+    let dx = x - s.heart_x
+    let dy = y - s.heart_y
+    // The beat takes a moment to get from the middle to the edges.
+    let beat = thump(s.heart - (dx * dx + dy * dy).sqrt() * 0.00045)
+    let t = s.clock
+    let swell: f32 = 0.0
+    let wx: f32 = 0.0
+    let wy: f32 = 0.0
+    match sort {
+        0 => {
+            // Fibres shiver now and then, and pull along their length.
+            let fit = hi((t * 0.83 + x * 0.009 + off).sin() - 0.25, 0.0)
+            swell = beat * 11.0
+            wx = beat * 2.2 * (y * 0.031 + off).sin() + fit * fit * 2.2 * (y * 0.055 + t * 7.0 + off).sin()
+            wy = beat * 0.8
+        }
+        1 => {
+            // Loose and heavy, so it wobbles on after the beat.
+            let late = thump(s.heart - 0.13)
+            swell = beat * 8.5
+            wx = (late - beat) * 1.5 * (y * 0.040 + off).cos() + 0.5 * (t * 1.3 + y * 0.03 + off).sin()
+            wy = late * 2.0
+        }
+        2 => {
+            // Slow waves squeeze along it.
+            swell = beat * 6.0 + 7.5 * (x * 0.021 + y * 0.029 - t * 1.7 + off).sin()
+            wx = 2.6 * (y * 0.019 + t * 0.9 + off).sin()
+            wy = 2.2 * (x * 0.023 - t * 0.7 + off).sin()
+        }
+        3 => {
+            // Something is crawling underneath.
+            swell = beat * 2.0 + 4.0 * (x * 0.060 + t * 1.1 + off).sin() * (y * 0.070 - t * 0.9 + off).sin()
+            wx = 0.9 * (y * 0.085 + t * 2.3 + off).sin()
+            wy = 0.9 * (x * 0.075 - t * 1.9 + off).sin()
+        }
+        _ => swell = beat * 1.6
+    }
+    let k = s.life * s.px
+    Stir {
+        x: (n.x * swell + wx) * k, y: (n.y * swell + wy) * k, flush: (if sort == 4 { beat * 0.25 } else { beat }) * s.life
+        tilt_x: ((x * 0.050 + y * 0.021 + t * 2.1 + off).sin() * 0.035 + (beat - 0.3) * 0.050 * (x * 0.09 - t * 3.0).sin()) * s.life
+        tilt_y: ((y * 0.057 - x * 0.017 - t * 1.8 + off).sin() * 0.035 + (beat - 0.3) * 0.050 * (y * 0.08 + t * 2.6).sin()) * s.life
+    }
+}
+
+/// How much bigger a block's flesh is drawn at the moment, as it breathes.
+fn breath(sort: u64, off: f32, s: Scene) -> f32 {
+    let deep: f32 = if sort == 2 { 0.013 } else if sort == 4 { 0.003 } else { 0.008 }
+    1.0 + deep * (1.0 + (s.clock * 1.05 + off).sin()) * s.life
+}

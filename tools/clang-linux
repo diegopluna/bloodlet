@@ -1,0 +1,16 @@
+#!/bin/sh
+# Blood 0.0.19 can't build its own `ui` package on Linux: it bans inline assembly in packages, and `ui` uses a line of it
+# to name the libraries it needs (https://github.com/anomalyco/blood/issues/229). This lifts the ban for those files only.
+# usage: BLOOD_CC=$PWD/tools/clang-linux blood build bloodlet.main -o bloodlet
+own=no
+for a in "$@"; do
+  case $a in */linux/*_linux.c) own=yes ;; esac
+done
+if [ $own = yes ]; then
+  n=$#
+  while [ "$n" -gt 0 ]; do
+    a=$1; shift; n=$((n - 1))
+    [ "$a" = -fno-gnu-inline-asm ] || set -- "$@" "$a"
+  done
+fi
+exec "${CLANG:-clang-20}" "$@"

@@ -1,0 +1,224 @@
+/// Decides which folders are worth offering for removal. A name alone is never enough when the name is common: `target`
+/// needs a `Cargo.toml` beside it, and `dist` also has to be ignored by git.
+namespace bloodlet
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Worktree, Deps, Build, Cache }
+
+pub struct Rule {
+    kind: Kind
+    /// What it is, in a few words.
+    what: str
+    /// How to get it back.
+    back: str
+    /// Common names such as `dist` are only offered once git confirms it ignores them.
+    ask_git: bool = false
+    /// A git repository inside is expected, as in Cargo's checkouts.
+    repos_ok: bool = false
+}
+
+pub const HAS_PACKAGE_JSON: u32 = 1
+pub const HAS_CARGO: u32 = 2
+pub const HAS_POM: u32 = 4
+pub const HAS_GRADLE: u32 = 8
+pub const HAS_PODFILE: u32 = 16
+pub const HAS_PUBSPEC: u32 = 32
+pub const HAS_BLOOD: u32 = 64
+pub const HAS_ZIG: u32 = 128
+pub const HAS_MIX: u32 = 256
+pub const HAS_SWIFT: u32 = 512
+pub const HAS_COMPOSER: u32 = 1024
+pub const HAS_DOTNET: u32 = 2048
+pub const HAS_PYTHON: u32 = 4096
+pub const HAS_VENV_CFG: u32 = 8192
+pub const HAS_ENV_FILE: u32 = 16384
+pub const HAS_GIT_FILE: u32 = 32768
+pub const HAS_GIT_DIR: u32 = 65536
+
+/// The evidence one file name gives about the folder it sits in.
+pub fn evidence(name: str) -> u32 {
+    if name == "package.json" { return HAS_PACKAGE_JSON }
+    if name == "Cargo.toml" { return HAS_CARGO }
+    if name == "pom.xml" { return HAS_POM }
+    if name.starts_with("build.gradle") || name.starts_with("settings.gradle") { return HAS_GRADLE }
+    if name == "Podfile" { return HAS_PODFILE }
+    if name == "pubspec.yaml" { return HAS_PUBSPEC }
+    if name == "package.blood" { return HAS_BLOOD }
+    if name == "build.zig" { return HAS_ZIG }
+    if name == "mix.exs" { return HAS_MIX }
+    if name == "Package.swift" { return HAS_SWIFT }
+    if name == "composer.json" { return HAS_COMPOSER }
+    if name.ends_with(".csproj") || name.ends_with(".fsproj") { return HAS_DOTNET }
+    if name == "pyproject.toml" || name == "setup.py" { return HAS_PYTHON }
+    if name == "pyvenv.cfg" { return HAS_VENV_CFG }
+    if is_env_file(name) { return HAS_ENV_FILE }
+    0
+}
+
+/// Real settings such as `.env` and `.env.local`, not the samples that projects check in.
+pub fn is_env_file(name: str) -> bool {
+    if name != ".env" && !name.starts_with(".env.") { return false }
+    !(name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".template") || name.ends_with(".dist"))
+}
+
+fn has(ev: u32, want: u32) -> bool { (ev & want) != 0 }
+
+fn deps(what: str, back: str) -> Option<Rule> { .Some(Rule { kind: .Deps, what: what.clone(), back: back.clone() }) }
+fn build(what: str, back: str) -> Option<Rule> { .Some(Rule { kind: .Build, what: what.clone(), back: back.clone() }) }
+fn maybe_build(what: str) -> Option<Rule> {
+    .Some(Rule { kind: .Build, what: what.clone(), back: "Rebuild the project", ask_git: true })
+}
+
+/// A folder called `name` inside a folder whose files give the evidence `ev`.
+pub fn match_child(name: str, ev: u32) -> Option<Rule> {
+    if has(ev, HAS_PACKAGE_JSON) {
+        if name == "node_modules" { return deps("npm packages", "Run your package manager's install") }
+        if name == ".next" { return build("Next.js build", "Rebuild the project") }
+        if name == ".nuxt" { return build("Nuxt build", "Rebuild the project") }
+        if name == ".svelte-kit" { return build("SvelteKit build", "Rebuild the project") }
+        if name == ".turbo" { return build("Turborepo cache", "Rebuild the project") }
+        if name == ".parcel-cache" { return build("Parcel cache", "Rebuild the project") }
+        if name == ".angular" { return build("Angular cache", "Rebuild the project") }
+        if name == ".expo" { return maybe_build("Expo cache") }
+        if name == "storybook-static" { return maybe_build("Storybook build") }
+        if name == "coverage" { return maybe_build("Test coverage") }
+        if name == "dist" || name == "build" || name == "out" || name == ".output" { return maybe_build("Build output") }
+    }
+    if name == "target" {
+        if has(ev, HAS_CARGO) { return build("Rust build", "Run cargo build") }
+        if has(ev, HAS_POM) { return build("Maven build", "Run mvn package") }
+    }
+    if has(ev, HAS_GRADLE) {
+        if name == ".gradle" { return build("Gradle cache", "Rebuild the project") }
+        if name == "build" { return maybe_build("Gradle build") }
+    }
+    if has(ev, HAS_PODFILE) && name == "Pods" { return deps("CocoaPods", "Run pod install") }
+    if has(ev, HAS_PUBSPEC) {
+        if name == ".dart_tool" { return build("Dart build", "Rebuild the project") }
+        if name == "build" { return maybe_build("Flutter build") }
+    }
+    if has(ev, HAS_BLOOD) && name == ".blood" { return build("Blood build", "Run blood build") }
+    if has(ev, HAS_ZIG) && (name == ".zig-cache" || name == "zig-cache" || name == "zig-out") { return build("Zig build", "Run zig build") }
+    if has(ev, HAS_MIX) {
+        if name == "_build" { return build("Elixir build", "Run mix compile") }
+        if name == "deps" { return .Some(Rule { kind: .Deps, what: "Elixir packages", back: "Run mix deps.get", ask_git: true }) }
+    }
+    if has(ev, HAS_SWIFT) && name == ".build" { return build("Swift build", "Run swift build") }
+    if has(ev, HAS_COMPOSER) && name == "vendor" {
+        return .Some(Rule { kind: .Deps, what: "Composer packages", back: "Run composer install", ask_git: true })
+    }
+    if has(ev, HAS_DOTNET) && (name == "bin" || name == "obj") { return maybe_build(".NET build") }
+    if has(ev, HAS_PYTHON) && (name == "build" || name == "dist") { return maybe_build("Python build") }
+    if name == "__pycache__" { return build("Python bytecode", "Python rebuilds it") }
+    if name == ".pytest_cache" || name == ".mypy_cache" || name == ".ruff_cache" { return build("Python tool cache", "The tool rebuilds it") }
+    if name == ".tox" || name == ".nox" { return deps("Python test environments", "Run your tests again") }
+    .None
+}
+
+pub fn venv_rule() -> Rule { Rule { kind: .Deps, what: "Python environment", back: "Create it again and reinstall packages" } }
+
+pub fn worktree_rule() -> Rule { Rule { kind: .Worktree, what: "Git worktree", back: "Branch is kept: git worktree add" } }
+
+struct HomeRule { at: str, what: str, repos_ok: bool = false }
+
+/// Package manager and tool caches at fixed places under the home folder.
+fn home_rules() -> Vec<HomeRule> {
+    [
+        HomeRule { at: ".npm/_cacache", what: "npm downloads" },
+        HomeRule { at: ".npm/_npx", what: "npx packages" },
+        HomeRule { at: ".bun/install/cache", what: "Bun downloads" },
+        HomeRule { at: ".cargo/registry", what: "Cargo downloads" },
+        HomeRule { at: ".cargo/git", what: "Cargo git checkouts", repos_ok: true },
+        HomeRule { at: ".gradle/caches", what: "Gradle downloads" },
+        HomeRule { at: ".cache/uv", what: "uv downloads", repos_ok: true },
+        HomeRule { at: ".cache/pip", what: "pip downloads" },
+        HomeRule { at: ".cache/yarn", what: "Yarn downloads", repos_ok: true },
+        HomeRule { at: ".cache/pnpm", what: "pnpm metadata" },
+        HomeRule { at: ".cache/go-build", what: "Go build cache" },
+        HomeRule { at: ".cache/ms-playwright", what: "Playwright browsers" },
+        HomeRule { at: ".cache/Cypress", what: "Cypress browsers" },
+        HomeRule { at: ".cache/electron", what: "Electron downloads" },
+        HomeRule { at: ".cache/deno", what: "Deno downloads" },
+        HomeRule { at: ".cache/Homebrew", what: "Homebrew downloads", repos_ok: true },
+        HomeRule { at: ".cache/blood/objs", what: "Blood compile cache" },
+        HomeRule { at: ".cache/huggingface/hub", what: "Hugging Face models" },
+        HomeRule { at: ".cache/puppeteer", what: "Puppeteer browsers" },
+        HomeRule { at: ".cache/node/corepack", what: "Corepack downloads" },
+        HomeRule { at: ".pub-cache/hosted", what: "Dart downloads" },
+        HomeRule { at: "go/pkg/mod", what: "Go modules" },
+        HomeRule { at: "Library/pnpm/store", what: "pnpm store" },
+        HomeRule { at: ".local/share/pnpm/store", what: "pnpm store" },
+        HomeRule { at: "Library/Caches/Homebrew", what: "Homebrew downloads", repos_ok: true },
+        HomeRule { at: "Library/Caches/Yarn", what: "Yarn downloads", repos_ok: true },
+        HomeRule { at: "Library/Caches/pnpm", what: "pnpm metadata" },
+        HomeRule { at: "Library/Caches/pip", what: "pip downloads" },
+        HomeRule { at: "Library/Caches/go-build", what: "Go build cache" },
+        HomeRule { at: "Library/Caches/CocoaPods", what: "CocoaPods downloads", repos_ok: true },
+        HomeRule { at: "Library/Caches/ms-playwright", what: "Playwright browsers" },
+        HomeRule { at: "Library/Caches/Cypress", what: "Cypress browsers" },
+        HomeRule { at: "Library/Caches/electron", what: "Electron downloads" },
+        HomeRule { at: "Library/Caches/deno", what: "Deno downloads" },
+        HomeRule { at: "Library/Caches/org.swift.swiftpm", what: "Swift packages", repos_ok: true },
+        HomeRule { at: "Library/Developer/Xcode/DerivedData", what: "Xcode builds", repos_ok: true },
+        HomeRule { at: "Library/Developer/Xcode/iOS DeviceSupport", what: "Xcode device files" },
+        HomeRule { at: "Library/Developer/CoreSimulator/Caches", what: "Simulator caches" },
+    ]
+}
+
+/// The rule for `rel`, a path relative to the home folder.
+pub fn match_home(rel: str) -> Option<Rule> {
+    for r in home_rules() {
+        if rel == r.at { return .Some(Rule { kind: .Cache, what: r.what.clone(), back: "Downloaded again when needed", repos_ok: r.repos_ok }) }
+    }
+    .None
+}
+
+/// Whether `rel` has to be opened to reach one of the caches above.
+fn leads_to_cache(rel: str) -> bool {
+    let prefix = "${rel}/"
+    for r in home_rules() { if r.at.starts_with(prefix) { return true } }
+    false
+}
+
+/// Places the scan never opens: system data, the Trash and media libraries. `rel` is relative to the home folder.
+pub fn skip_home(rel: str) -> bool {
+    if rel == ".Trash" || rel == ".local/share/Trash" { return true }
+    if rel == "Library" { return false }
+    if rel.starts_with("Library/") { return !(leads_to_cache(rel)) }
+    rel == "Music" || rel == "Movies" || rel == "Videos" || rel == "Pictures" || rel == "Applications"
+}
+
+/// Bundles look like one file in Finder, so nothing inside them is offered.
+pub fn is_bundle(name: str) -> bool {
+    name.ends_with(".app") || name.ends_with(".photoslibrary") || name.ends_with(".musiclibrary") || name.ends_with(".framework") || name.ends_with(".sparsebundle")
+}
+
+/// Inside a hidden folder of the home folder, an installed tool looks just like a project. Only git repositories count
+/// there, and never a tool's plugins or extensions.
+pub fn is_tool_home(rel: str) -> bool { rel.starts_with(".") }
+
+pub fn is_plugin_dir(name: str) -> bool { name == "plugins" || name == "extensions" }
+
+/// The administrative folder a worktree's `.git` file points to, or `.None` for a submodule or anything else.
+pub fn worktree_gitdir(dot_git: str, folder: str) -> Option<str> {
+    let line = dot_git.trim()
+    if !line.starts_with("gitdir:") { return .None }
+    let raw = line[7..line.len()].trim()
+    if raw.contains("\n") { return .None }
+    let full = if raw.starts_with("/") { raw } else { std.path.normalize(std.path.join(folder, raw)) }
+    let parent = std.path.parent(full) ?? ""
+    if parent.ends_with("/worktrees") { .Some(full) } else { .None }
+}
+
+/// The repository's shared git folder: `<common>/worktrees/<name>` without its last two parts.
+pub fn common_dir(gitdir: str) -> str {
+    std.path.parent(std.path.parent(gitdir) ?? "") ?? ""
+}
+
+/// The folder a person would recognise the repository by.
+pub fn repo_name(common: str) -> str {
+    let last = std.path.file_name(common) ?? common.clone()
+    if last == ".git" { return std.path.file_name(std.path.parent(common) ?? "") ?? last }
+    if last.ends_with(".git") && last.len() > 4 { return last[0..last.len() - 4].clone() }
+    last
+}

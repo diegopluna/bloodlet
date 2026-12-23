@@ -1,0 +1,237 @@
+/// The safety checks. Anything here that can't be answered counts as a reason not to remove.
+namespace bloodlet
+
+/// A running program and the folder it is working in.
+pub struct Busy { name: str, cwd: str }
+
+struct Ran { code: i64, out: str, err: str, more: bool }
+
+fn run_tool(args: Vec<str>, limit: u64) -> Ran needs { std.sys.Process } { run_for(args, limit, 30) }
+
+/// For deleting, which can take minutes and mustn't be cut off halfway.
+fn run_long(args: Vec<str>) -> Ran needs { std.sys.Process } { run_for(args, 100000, 7200) }
+
+fn run_for(args: Vec<str>, limit: u64, seconds: u64) -> Ran needs { std.sys.Process } {
+    // Git variables from a surrounding hook or shell would point it at the wrong repository.
+    let c = std.sys.command("/usr/bin/env")
+    for a in ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR", "LC_ALL=C"] { std.sys.arg(mut c, a) }
+    for a in args { std.sys.arg(mut c, a) }
+    c.timeout_ns = seconds * 1000000000
+    try {
+        let r = std.sys.run_bytes(c, limit)?
+        let code: i64 = if r.status is std.sys.Exit.Code { code } { code.to_i64() } else { -1 }
+        Ran { code: if r.timed_out { -1 } else { code }, out: std.text.from_utf8_lossy(r.stdout), err: std.text.from_utf8_lossy(r.stderr), more: r.truncated }
+    } catch { std.sys.IoError { .. } => Ran { code: -1, out: "", err: "", more: false } }
+}
+
+fn git(dir: str, args: [str], limit: u64) -> Ran needs { std.sys.Process } {
+    let all: Vec<str> = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    run_tool(all, limit)
+}
+
+/// Every program's working folder, or `.None` when the system wouldn't say.
+pub fn busy_folders() -> Option<Vec<Busy>> needs { std.sys.Process, std.sys.Fs } {
+    if std.os.linux() {
+        let all = busy_linux()
+        return if all.is_empty() { .None } else { .Some(all) }
+    }
+    let r = run_tool(["/usr/sbin/lsof", "-w", "-a", "-d", "cwd", "-Fcn"], 8000000)
+    let found = parse_lsof(r.out)
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// Linux says it in `/proc`. Other people's programs stay hidden, as they do from `lsof`.
+fn busy_linux() -> Vec<Busy> needs { std.sys.Fs } {
+    let out: Vec<Busy> = []
+    for d in std.sys.Fs.list("/proc") ?? [] {
+        if (std.num.parse_u64(d.name) ?? 0) == 0 { continue }
+        let cwd = std.sys.Fs.read_link("/proc/${d.name}/cwd") ?? ""
+        if !cwd.starts_with("/") { continue }
+        let name = (std.sys.Fs.read_text("/proc/${d.name}/comm") ?? "").trim().clone()
+        out.push(Busy { name: if name == "" { "a program" } else { name }, cwd })
+    }
+    out
+}
+
+pub fn parse_lsof(text: str) -> Vec<Busy> {
+    let out: Vec<Busy> = []
+    let name = ""
+    for line in text.lines() {
+        if line.starts_with("c") { name = line[1..line.len()].clone() }
+        else if line.starts_with("n/") { out.push(Busy { name: name.clone(), cwd: line[1..line.len()].clone() }) }
+    }
+    out
+}
+
+pub fn under(path: str, folder: str) -> bool {
+    path == folder || (path.len() > folder.len() && path.starts_with(folder) && path.byte(folder.len()) == 47)
+}
+
+fn is_shell(name: str) -> bool {
+    name == "zsh" || name == "bash" || name == "fish" || name == "sh" || name == "login" || name == "-zsh" || name == "nu"
+}
+
+fn in_use(it: Item, busy: Vec<Busy>) -> str {
+    for b in busy { if under(b.cwd, it.path) { return "Open in ${b.name}" } }
+    ""
+}
+
+/// A program working in the project next to a folder like `node_modules` probably needs it.
+fn used_nearby(it: Item, busy: Vec<Busy>) -> str {
+    let project = std.path.parent(it.path) ?? ""
+    if project == "" { return "" }
+    for b in busy { if !is_shell(b.name) && under(b.cwd, project) { return "${b.name} is running in this project" } }
+    ""
+}
+
+/// What `git status --porcelain=v2 --branch` said.
+pub struct Status { alone: Vec<str> = [], head: str = "", branch: str = "", ahead: u64 = 0, upstream: bool = false, changes: u64 = 0 }
+
+pub fn parse_status(text: str) -> Status {
+    let s = Status {}
+    for line in text.lines() {
+        if line.starts_with("# branch.oid ") { s.head = line[13..line.len()].clone() }
+        else if line.starts_with("# branch.head ") { s.branch = line[14..line.len()].clone() }
+        else if line.starts_with("# branch.ab +") {
+            s.upstream = true
+            let rest = line[13..line.len()]
+            let sp = rest.find(" ") ?? rest.len()
+            s.ahead = std.num.parse_u64(rest[0..sp]) ?? 0
+        } else if line.starts_with("! ") {
+            // Ignored files are nowhere in git, so this may be their only copy. Whole folders are nearly always build output.
+            let name = std.path.file_name(line[2..line.len()]) ?? ""
+            if !line.ends_with("/") && !line.ends_with("/\"") && !is_litter(name) {
+                if name.starts_with(".env") && !s.alone.is_empty() && !s.alone[0].starts_with(".env") { s.alone.push(s.alone[0].clone()); s.alone[0] = name.clone() } else { s.alone.push(name.clone()) }
+            }
+        } else if line.len() > 0 && !line.starts_with("#") { s.changes += 1 }
+    }
+    s
+}
+
+/// Ignored files that nobody would miss.
+fn is_litter(name: str) -> bool {
+    name == ".DS_Store" || name == "next-env.d.ts" || name.ends_with(".log") || name.ends_with(".tsbuildinfo") || name.ends_with(".pyc") || name == ".eslintcache"
+}
+
+/// Names the files that would be lost with a worktree, or says nothing.
+pub fn loses(alone: Vec<str>) -> str {
+    if alone.is_empty() { return "" }
+    if alone.len() == 1 { "Loses ${alone[0]}" } else { "Loses ${alone[0]} and ${alone.len() - 1} more" }
+}
+
+fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 ${one}" } else { "${n} ${many}" } }
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+/// Adds `more` to an item's note.
+fn also(mut it: Item, more: str) { it.note = if it.note == "" { more.clone() } else { "${it.note}, ${more}" } }
+
+/// Sets `lock`, `note` and `branch` for a worktree. Its branch outlives it, so only work git doesn't hold is at risk.
+fn check_worktree(mut it: Item) needs { std.sys.Process, std.sys.Fs } {
+    let gd = it.gitdir
+    if !(std.sys.Fs.exists("${gd}/HEAD") ?? false) { it.lock = "Its main repository is missing"; return }
+    let registered = (std.sys.Fs.read_text("${gd}/gitdir") ?? "").trim()
+    let here = std.sys.Fs.resolve(std.path.join(it.path, ".git")) ?? "?"
+    if registered != "${it.path}/.git" && (std.sys.Fs.resolve(registered) ?? "") != here {
+        it.lock = "Git has this worktree at another place"
+        return
+    }
+    if there("${gd}/locked") {
+        let why = (std.sys.Fs.read_text("${gd}/locked") ?? "").trim()
+        it.lock = if why == "" { "Locked with git worktree lock" } else { "Locked: ${why}" }
+        return
+    }
+    for f in ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"] {
+        if there("${gd}/${f}") { it.lock = "In the middle of a merge or rebase"; return }
+    }
+    if there("${gd}/modules") { it.lock = "Has submodules"; return }
+    let r = git(it.path, ["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"], 4000000)
+    if r.code != 0 || r.more { it.lock = "Git couldn't check it"; return }
+    let s = parse_status(r.out)
+    if s.head == "" { it.lock = "Git couldn't check it"; return }
+    it.branch = if s.branch == "(detached)" { "detached" } else { s.branch.clone() }
+    if s.changes > 0 { it.lock = plural(s.changes, "uncommitted change", "uncommitted changes"); return }
+    it.note = loses(s.alone)
+    if s.branch == "(detached)" {
+        let refs = git(it.path, ["for-each-ref", "--contains", "HEAD", "--count=1", "refs/heads", "refs/remotes", "refs/tags"], 100000)
+        if refs.code != 0 { it.lock = "Git couldn't check it" }
+        else if refs.out.trim() == "" { it.lock = "Commits that aren't on any branch" }
+        return
+    }
+    if s.upstream {
+        if s.ahead > 0 { also(mut it, plural(s.ahead, "commit not pushed", "commits not pushed")) }
+    } else {
+        let refs = git(it.path, ["for-each-ref", "--contains", "HEAD", "--count=1", "refs/remotes"], 100000)
+        if refs.code == 0 && refs.out.trim() == "" { also(mut it, if it.note == "" { "Branch not pushed" } else { "branch not pushed" }) }
+    }
+}
+
+/// Makes sure git isn't keeping any of this folder, and that a common name really is build output.
+fn check_project(mut it: Item) needs { std.sys.Process } {
+    let dir = std.path.parent(it.path) ?? "/"
+    let name = std.path.file_name(it.path) ?? ""
+    if it.ask_git {
+        let r = git(dir, ["check-ignore", "-q", "--", name.clone()], 1000)
+        if r.code != 0 { it.dropped = true; return }
+    }
+    let r = git(dir, ["ls-files", "-z", "--", ":(literal)${name}"], 4000)
+    if r.more || r.out != "" { it.lock = "Git tracks files in here"; return }
+    if r.code != 0 && !r.err.contains("not a git repository") { it.lock = "Git couldn't check it" }
+}
+
+/// Runs every check on one item. `busy` is `.None` when running programs couldn't be listed.
+pub fn check(mut it: Item, busy: Option<Vec<Busy>>) needs { std.sys.Process, std.sys.Fs } {
+    it.lock = ""
+    it.note = ""
+    if it.kind is .Worktree { check_worktree(mut it) } else if !(it.kind is .Cache) { check_project(mut it) }
+    if it.lock == "" && it.has_repo { it.lock = "Another git repository is inside" }
+    if busy is .Some(b) {
+        if it.lock == "" { it.lock = in_use(it, b) }
+        if it.lock == "" && it.note == "" && !(it.kind is .Worktree) && !(it.kind is .Cache) { it.note = used_nearby(it, b) }
+    } else if it.lock == "" { it.lock = "Couldn't tell whether it's in use" }
+    if it.lock == "" && it.has_env && !it.note.contains("Loses") { it.note = if it.note == "" { "Has a .env file" } else { "${it.note}, has a .env file" } }
+    it.checked = true
+}
+
+fn copy_item(it: Item) -> Item { it.clone() }
+
+fn put_check(mut b: Board, ix: u64, it: Item) {
+    b.items[ix].lock = it.lock.clone()
+    b.items[ix].note = it.note.clone()
+    b.items[ix].branch = it.branch.clone()
+    b.items[ix].dropped = it.dropped
+    b.items[ix].checked = true
+    b.done += 1
+}
+
+fn check_some(e: Engine, order: Vec<u64>, next: std.sync.Atomic<u64>, busy: Option<Vec<Busy>>) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let at = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if at >= order.len() || e.stop.load(std.sync.Ordering.Relaxed) != 0 { return }
+        let it = e.board.with { mut b => copy_item(b.items[order[at]]) }
+        check(mut it, busy)
+        e.board.with { mut b => put_check(mut b, order[at], it) }
+    }
+}
+
+/// Checks everything the scan found, a few at a time.
+pub fn Engine.check_all(e: Engine) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let busy = busy_folders()
+    // The biggest first, since those are the ones people look at.
+    let order: Vec<u64> = e.board.with { mut b =>
+        let sums = totals(b.items)
+        let o: Vec<u64> = []
+        for i in 0..b.items.len() { if b.items[i].kind is .Worktree || sums[i] >= SMALL { o.push(i) } }
+        o.sort_by(|x, y| if sums[x] > sums[y] { .Less } else if sums[x] < sums[y] { .Greater } else { .Equal })
+        b.phase = .Checking
+        b.done = 0
+        b.todo = o.len()
+        o
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let _ = std.tasks.run_workers<u8>(8, |_k: u64| -> u8 { check_some(e, order, next, busy); 0u8 })
+}
+
+/// Anything smaller than this isn't worth a row, except worktrees.
+pub const SMALL: u64 = 1000000

@@ -1,0 +1,562 @@
+/// Puts the map together from the rendered pictures, on the processor. A torch follows the pointer, picked blocks fill with
+/// blood from their deepest folds up, and everything that moves is laid on top.
+namespace bloodlet
+
+/// One block, in pixels.
+@derive(Copy)
+pub struct Meat {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    kind: Kind
+    /// How much of it is picked, 0 to 1.
+    fill: f32
+    /// 1 under the pointer, 0 otherwise.
+    hot: f32
+    locked: bool
+    seed: u32
+}
+
+@derive(Copy)
+pub struct Drop { x: f32, y: f32, vx: f32, vy: f32, r: f32, life: f32, chunk: bool = false }
+
+/// Blood on the glass, with a run below it. It fades as `life` goes to 0.
+@derive(Copy)
+pub struct Stain { x: f32, y: f32, r: f32, run: f32, life: f32, seed: u32 }
+
+/// One run of blood down from the top edge.
+@derive(Copy)
+pub struct Drip { x: f32, r: f32, len: f32 }
+
+/// Everything in one picture of the map. The torch is at `tx`, `ty` and shines as brightly as `torch`, 0 to 1.
+pub struct Scene {
+    meats: Vec<Meat>
+    eyes: Vec<Eye>
+    drops: Vec<Drop>
+    stains: Vec<Stain>
+    px: f32
+    clock: f32
+    slosh: f32
+    beat: f32
+    tx: f32
+    ty: f32
+    torch: f32
+    /// How alive it all is, 0 to 1, the beats so far, and where the heart is, in points.
+    life: f32
+    heart: f32
+    heart_x: f32
+    heart_y: f32
+}
+
+fn sort_of(m: Meat) -> u64 {
+    if m.locked { return 4 }
+    match m.kind { .Worktree => 0, .Deps => 1, .Build => 2, .Cache => 3 }
+}
+
+/// Close to `exp(-x)` for `x` from 0 up, and much faster.
+@inline(always) fn fade(x: f32) -> f32 { 1.0 / (1.0 + x * (1.0 + x * (0.48 + x * 0.235))) }
+
+/// Where the light comes from at one spot, and how much of it gets there.
+@derive(Copy)
+struct Beam { x: f32, y: f32, z: f32, k: f32 }
+
+@inline(always)
+fn beam(s: Scene, x: f32, y: f32) -> Beam {
+    let dx = s.tx - x
+    let dy = s.ty - y
+    let q = dx * dx + dy * dy
+    let up = 80.0 * s.px
+    let reach = 200.0 * s.px
+    let near = 1.0 / (1.0 + q / (reach * reach))
+    let inv = 1.0 / (q + up * up).sqrt()
+    Beam { x: dx * inv, y: dy * inv, z: up * inv, k: near * near * s.torch }
+}
+
+/// How sharply a surface facing `nx`, `ny`, `nz` mirrors the torch towards the eye.
+@inline(always)
+fn gleam(b: Beam, nx: f32, ny: f32, nz: f32, liquid: f32) -> f32 {
+    let d = hi(nx * b.x + ny * b.y + nz * (b.z + 1.0), 0.0)
+    let c = d * d / (2.0 + 2.0 * b.z)
+    let c2 = c * c
+    let c4 = c2 * c2
+    let c8 = c4 * c4
+    let dull = c8 * c8 * c8
+    if liquid <= 0.0 { return dull }
+    let c64 = dull * dull * c8 * c8
+    let c256 = c64 * c64 * c64 * c64
+    mixf(dull, c64 * 0.035 + c256 * 0.10 + c256 * c256 * c256 * c256 * 2.6, liquid)
+}
+
+/// The light there is without the torch. The room dims while the torch is on.
+@inline(always) fn dusk(s: Scene) -> f32 { 0.84 - 0.58 * s.torch }
+
+/// How high the blood stands in a block, on the scale of the flesh's own height, 0 to 1. `down` is -1 at the top edge.
+@inline(always)
+fn tide(m: Meat, s: Scene, x: f32, y: f32, down: f32) -> f32 {
+    let at = m.fill * 1.34 - 0.04 + (1.0 - m.fill) * down * 0.12
+    if s.slosh <= 0.0 { return at }
+    let a = (x * 0.040 / s.px + y * 0.012 / s.px + s.clock * 5.0).sin()
+    let b = (x * 0.019 / s.px - y * 0.031 / s.px - s.clock * 3.4).sin()
+    at + (a + b * 1.3) * s.slosh * 0.055
+}
+
+@inline(always) fn folded(i: u64, n: u64) -> u64 { let k = i % (n * 2); if k < n { k } else { n * 2 - 1 - k } }
+
+/// Draws one line of one block.
+fn carve(m: Meat, p: Plate, s: Scene, y: u64, w: u64, mut row: [u8]) {
+    let px = s.px
+    let half_w = m.w * 0.5
+    let half_h = m.h * 0.5
+    let corner = lo(9.0 * px, lo(half_w, half_h))
+    let bulge = lo(16.0 * px, lo(half_w, half_h))
+    let fy = y.to_f32() + 0.5
+    let cy = fy - (m.y + half_h)
+    let x0 = hi(m.x, 0.0).to_u64()
+    let x1 = std.num.min(hi(m.x + m.w + 1.0, 0.0).to_u64(), w)
+    // The pictures are made for two pixels to a point.
+    let jump: u64 = if px < 1.5 { 2 } else { 1 }
+    let ox = (chance(m.seed, 1, 41) * hi(p.w.to_f32() - m.w * jump.to_f32(), 0.0)).to_u64()
+    let oy = (chance(m.seed, 2, 41) * hi(p.h.to_f32() - m.h * jump.to_f32(), 0.0)).to_u64()
+    let dots = p.dots.view_of()
+    let sort = sort_of(m)
+    let off = chance(m.seed, 5, 41) * 6.28
+    let wide_of = jump.to_f32()
+    let ease = 1.0 / breath(sort, off, s)
+    // How it stirs is worked out every few pixels and blended in between.
+    let left_x = x0.to_f32()
+    let here = knot_at(m, p, s, sort, off, left_x, fy, ease, ox, oy, wide_of)
+    let next = here
+    let j: u64 = 0
+    let boost = 1.0 + m.hot * 0.30 + s.beat * 0.20
+    let room = dusk(s)
+    // The corner with the label sinks into shadow, so the text reads over pale flesh too.
+    let wide = lo(m.w * 1.05, 250.0 * px)
+    let sy = (cy + half_h) / (if m.h > 96.0 * px && m.w > 210.0 * px { 96.0 * px } else { 76.0 * px })
+    let dim_y = sy * sy
+    let per_wide = 1.0 / wide
+    let dim: f32 = if m.w > 60.0 * px && m.h > 28.0 * px { 0.74 } else { 0.0 }
+    let per_bulge = 1.0 / bulge
+    let ey = unit(1.0 + (cy.abs() - half_h) / bulge)
+    let ry = if cy > 0.0 { ey * ey } else { 0.0 - ey * ey }
+    for x in x0..x1 {
+        let fx = x.to_f32() + 0.5
+        let cx = fx - (m.x + half_w)
+        if j == 0 {
+            here = next
+            next = knot_at(m, p, s, sort, off, x.to_f32() + 16.0, fy, ease, ox, oy, wide_of)
+        }
+        let e = j.to_f32() * 0.0625
+        j = if j == 15 { 0 } else { j + 1 }
+        let flush = mixf(here.flush, next.flush, e)
+        // The spot of the picture that has been pushed here.
+        let u = hi(ox.to_f32() + (m.x + half_w + cx * ease - mixf(here.x, next.x, e) - m.x - 0.5) * wide_of, 0.0)
+        let v = hi(oy.to_f32() + (half_h + cy * ease - mixf(here.y, next.y, e) - 0.5) * wide_of, 0.0)
+        let iu = u.to_u64()
+        let iv = v.to_u64()
+        let au = u - iu.to_f32()
+        let av = v - iv.to_f32()
+        let xa = if iu < p.w { iu } else { folded(iu, p.w) }
+        let xb = if iu + 1 < p.w { iu + 1 } else { folded(iu + 1, p.w) }
+        let ra = (if iv < p.h { iv } else { folded(iv, p.h) }) * p.w
+        let rb = (if iv + 1 < p.h { iv + 1 } else { folded(iv + 1, p.h) }) * p.w
+        let k = dots[ra + xa]
+        let k2 = dots[ra + xb]
+        let k3 = dots[rb + xa]
+        let k4 = dots[rb + xb]
+        let q1 = (1.0 - au) * (1.0 - av) * 0.0039216
+        let q2 = au * (1.0 - av) * 0.0039216
+        let q3 = (1.0 - au) * av * 0.0039216
+        let q4 = au * av * 0.0039216
+        let h = k.h.to_f32() * q1 + k2.h.to_f32() * q2 + k3.h.to_f32() * q3 + k4.h.to_f32() * q4
+        // Rounded box with a ragged edge, like something torn rather than cut. Well inside it there is no edge to work out.
+        let qx = cx.abs() - half_w + corner
+        let qy = cy.abs() - half_h + corner
+        let gx = hi(qx, 0.0)
+        let gy = hi(qy, 0.0)
+        let inner = hi(qx, qy) < corner - 14.0 * px
+        let cover: f32 = 1.0
+        let raw: f32 = 0.0
+        if !inner {
+            let out = if gx > 0.0 && gy > 0.0 { (gx * gx + gy * gy).sqrt() } else { gx + gy }
+            let d = out + lo(hi(qx, qy), 0.0) - corner + (1.0 - h) * 2.6 * px
+            cover = unit(0.5 - d)
+            if cover <= 0.0 { continue }
+            raw = unit(1.0 + d / (9.0 * px))
+            raw = raw * raw
+        }
+        let r = k.r.to_f32() * q1 + k2.r.to_f32() * q2 + k3.r.to_f32() * q3 + k4.r.to_f32() * q4
+        let g = k.g.to_f32() * q1 + k2.g.to_f32() * q2 + k3.g.to_f32() * q3 + k4.g.to_f32() * q4
+        let b = k.b.to_f32() * q1 + k2.b.to_f32() * q2 + k3.b.to_f32() * q3 + k4.b.to_f32() * q4
+        let c = ink(r * r, g * g * (1.0 - flush * 0.14), b * b * (1.0 - flush * 0.14))
+        // The slab rolls over at its sides, away from the lamp overhead and into the dark.
+        let ex = unit(1.0 + (cx.abs() - half_w) * per_bulge)
+        let rx = if cx > 0.0 { ex * ex } else { 0.0 - ex * ex }
+        if raw > 0.0 { c = blend(c, ink(c.r * 0.42 + 0.012, c.g * 0.08, c.b * 0.08), raw * 0.9) }
+        let nx = (k.nx.to_f32() - 128.0) * 0.0056 + rx * 0.55
+        let ny = (128.0 - k.ny.to_f32()) * 0.0056 + ry * 0.55
+        let nz = hi(1.0 - (nx * nx + ny * ny) * 0.5, 0.15)
+        let shape = (1.0 - rx * 0.16 - ry * 0.34) * (1.0 - raw * 0.55)
+        let shine: f32 = 0.38
+        let liquid: f32 = 0.0
+        let deep = if m.fill > 0.0 { tide(m, s, fx, fy, cy / half_h) + flush * 0.035 - h } else { -1.0 }
+        if deep > 0.0 {
+            // Light dies in blood: green and blue at once, red a little later. Then only the surface is left.
+            let thin = ink(c.r * fade(deep * 3.5) * 0.92, c.g * fade(deep * 34.0), c.b * fade(deep * 30.0))
+            let fr = k.fr.to_f32() * 0.0039216
+            let fg = k.fg.to_f32() * 0.0039216
+            let fb = k.fb.to_f32() * 0.0039216
+            let gloom = (0.45 + h * h * 1.60) * (1.0 - raw * 0.7)
+            c = blend(thin, lit(ink(fr * fr, fg * fg * 0.7, fb * fb * 0.7), gloom), 1.0 - fade(deep * 9.0))
+            c.r += 0.030 * unit(deep * 5.0) * (1.0 - raw)
+            // It climbs where it touches, and that lip is dark with a bright edge.
+            let lip = soft(0.035, 0.0, deep)
+            let edge = lip * soft(0.0, 0.010, deep) * hi(0.0 - ny * 0.8 - nx * 0.4, 0.0)
+            c = ink(c.r * (1.0 - lip * 0.55) + edge * 0.50, c.g * (1.0 - lip * 0.55) + edge * 0.30, c.b * (1.0 - lip * 0.55) + edge * 0.27)
+            let flat = unit(deep * 14.0)
+            // What lies just below still bulges the surface a little.
+            nx = nx * (1.0 - flat * 0.97)
+            ny = ny * (1.0 - flat * 0.97)
+            // Slow swells.
+            let sway = (fx * 0.011 / px + fy * 0.017 / px + off).sin() * 0.055 + (fx * 0.027 / px - fy * 0.013 / px + off * 2.0).sin() * 0.030
+            nx += (sway + mixf(here.tilt_x, next.tilt_x, e)) * flat
+            ny += (mixf(here.tilt_y, next.tilt_y, e) + (fy * 0.021 / px - fx * 0.008 / px + off).sin() * 0.055) * flat
+            if s.slosh > 0.0 {
+                nx += (fx * 0.06 / px + fy * 0.03 / px + s.clock * 5.0).sin() * s.slosh * 0.16
+                ny += (fy * 0.07 / px - fx * 0.02 / px - s.clock * 4.0).sin() * s.slosh * 0.16
+            }
+            liquid = flat
+            nz = 1.0 - (nx * nx + ny * ny) * 0.5
+            shine = 0.9
+        } else if deep > -0.16 && m.fill > 0.0 && !m.locked {
+            // A film of blood just above the surface.
+            let film = 1.0 + deep * 6.25
+            c = blend(c, ink(c.r * 0.60, c.g * 0.07, c.b * 0.08), film * 0.85)
+            shine = 0.8
+        }
+        let light = room * shape
+        let gloss: f32 = 0.0
+        if s.torch > 0.0 {
+            let t = beam(s, fx, fy)
+            light += t.k * 1.95 * hi(nx * t.x + ny * t.y + nz * t.z, 0.0) * (1.0 - raw * 0.4)
+            gloss = gleam(t, nx, ny, nz, liquid) * t.k * shine * (1.0 - raw) * (0.25 + 0.75 * t.z) * hi(unit(h * 2.2 - 0.5), liquid)
+        }
+        let sx = (cx + half_w) * per_wide
+        let dark = sx * sx + dim_y
+        let hush = if dark >= 1.0 { 1.0 } else { 1.0 - dim * soft(1.0, 0.12, dark) }
+        light = light * boost * hush * (0.94 + flush * 0.28 * (0.4 + h))
+        gloss = gloss * hush
+        c = ink(c.r * light * 1.03 + gloss * 0.66, c.g * light + gloss * 0.46, c.b * light * 0.96 + gloss * 0.38)
+        if cover >= 1.0 {
+            let at = x * 4
+            row[at] = byte(glow(c.b))
+            row[at + 1] = byte(glow(c.g))
+            row[at + 2] = byte(glow(c.r))
+        } else { lay(mut row, x * 4, lit(c, cover), cover) }
+    }
+}
+
+/// How the flesh stirs at one spot of a line. `ox` and `oy` are where the block sits in the picture.
+fn knot_at(m: Meat, p: Plate, s: Scene, sort: u64, off: f32, fx: f32, fy: f32, ease: f32, ox: u64, oy: u64, scale: f32) -> Stir {
+    let u = ox.to_f32() + (m.w * 0.5 + (fx - m.x - m.w * 0.5) * ease) * scale
+    let v = oy.to_f32() + (m.h * 0.5 + (fy - m.y - m.h * 0.5) * ease) * scale
+    stir(sort, off, s, p.field.lean(u, v), fx, fy)
+}
+
+/// Moves an eye with the flesh it sits in.
+fn carried(e: Eye, m: Meat, p: Plate, s: Scene) -> Eye {
+    if s.life <= 0.0 { return e }
+    let sort = sort_of(m)
+    let off = chance(m.seed, 5, 41) * 6.28
+    let scale: f32 = if s.px < 1.5 { 2.0 } else { 1.0 }
+    let ox = (chance(m.seed, 1, 41) * hi(p.w.to_f32() - m.w * scale, 0.0)).to_u64()
+    let oy = (chance(m.seed, 2, 41) * hi(p.h.to_f32() - m.h * scale, 0.0)).to_u64()
+    let grow = breath(sort, off, s)
+    let k = knot_at(m, p, s, sort, off, e.x, e.y, 1.0 / grow, ox, oy, scale)
+    let out = e
+    out.x = m.x + m.w * 0.5 + (e.x - m.x - m.w * 0.5) * grow + k.x
+    out.y = m.y + m.h * 0.5 + (e.y - m.y - m.h * 0.5) * grow + k.y
+    out.r = e.r * grow * (1.0 + k.flush * 0.022)
+    out
+}
+
+/// Stands in for a block's flesh when its picture is missing.
+fn plain(m: Meat, y: u64, w: u64, mut row: [u8]) {
+    let c = match m.kind { .Worktree => ink(0.13, 0.012, 0.014), .Deps => ink(0.24, 0.13, 0.05), .Build => ink(0.17, 0.06, 0.08), .Cache => ink(0.08, 0.07, 0.04) }
+    if m.locked { c = ink(0.035, 0.012, 0.010) }
+    c = blend(c, ink(0.20, 0.002, 0.004), m.fill)
+    let up = unit(y.to_f32() + 1.0 - m.y) * unit(m.y + m.h - y.to_f32())
+    let x0 = hi(m.x, 0.0).to_u64()
+    let x1 = std.num.min(hi(m.x + m.w, 0.0).to_u64(), w)
+    for x in x0..x1 { lay(mut row, x * 4, lit(c, (1.0 + m.hot * 0.3) * up), up) }
+}
+
+/// A number that changes whenever the flesh itself would look different. Eyes and flying blood don't count.
+@overflow(wrap)
+pub fn Scene.flesh_key(s: Scene, w: u64, h: u64) -> u64 {
+    let k: u64 = 1469598103934665603
+    let lamp = s.torch > 0.0
+    let add = [
+        w.to_f32(), h.to_f32(), s.slosh, s.beat, if s.slosh > 0.0 { s.clock } else { 0.0 }, s.torch, if lamp { s.tx } else { 0.0 }
+        if lamp { s.ty } else { 0.0 }, s.life, if s.life > 0.0 { s.heart } else { 0.0 }, if s.life > 0.0 { s.clock } else { 0.0 }
+    ]
+    for x in add { k = (k ^ x.to_bits().to_u64()) * 1099511628211 }
+    for m in s.meats {
+        for x in [m.x, m.y, m.w, m.h, m.fill, m.hot] { k = (k ^ x.to_bits().to_u64()) * 1099511628211 }
+        k = (k ^ (m.seed.to_u64() * 2 + (if m.locked { 1 } else { 0 }))) * 1099511628211
+    }
+    k
+}
+
+/// Draws the flesh alone into `out`, which holds rows of `w` pixels in BGRA order.
+pub fn draw_flesh(art: Art, s: Scene, w: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let lines: u64 = 8
+    std.tasks.par_for_chunks_mut<u8>(mut out, w * 4 * lines, |band: u64, mut part: [u8]| -> () {
+        let n = part.len() / (w * 4)
+        for i in 0..n { flesh_line(art, s, band * lines + i, w, mut part[i * w * 4..(i + 1) * w * 4]) }
+    })
+}
+
+/// Copies the finished flesh into `out` and draws everything that moves on top.
+pub fn draw_live(art: Art, s: Scene, flesh: Vec<u8>, w: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let eyes: Vec<Eye> = []
+    for e in s.eyes {
+        let m = s.meats[e.of]
+        let at = sort_of(m)
+        eyes.push(if at < art.plates.len() { carried(e, m, art.plates[at], s) } else { e })
+    }
+    let lines: u64 = 24
+    std.tasks.par_for_chunks_mut<u8>(mut out, w * 4 * lines, |band: u64, mut part: [u8]| -> () {
+        let from = band * lines * w * 4
+        part.copy_from(flesh.view_of()[from..from + part.len()])
+        let n = part.len() / (w * 4)
+        for i in 0..n { live_line(art, s, eyes, band * lines + i, w, mut part[i * w * 4..(i + 1) * w * 4]) }
+    })
+}
+
+fn flesh_line(art: Art, s: Scene, y: u64, w: u64, mut row: [u8]) {
+    // Nearly black between the blocks, with a trace of old blood.
+    for x in 0..w {
+        row[x * 4] = 4
+        row[x * 4 + 1] = 2
+        row[x * 4 + 2] = 12
+        row[x * 4 + 3] = 255
+    }
+    let fy = y.to_f32()
+    for m in s.meats {
+        if fy + 1.0 < m.y || fy > m.y + m.h || m.w < 2.0 || m.h < 2.0 { continue }
+        let at = sort_of(m)
+        if at < art.plates.len() && art.plates[at].w > 0 { carve(m, art.plates[at], s, y, w, mut row) } else { plain(m, y, w, mut row) }
+    }
+}
+
+fn live_line(art: Art, s: Scene, eyes: Vec<Eye>, y: u64, w: u64, mut row: [u8]) {
+    let fy = y.to_f32()
+    for e in eyes {
+        if fy <= e.y - e.r * 1.5 || fy >= e.y + e.r * 1.5 { continue }
+        let m = s.meats[e.of]
+        if fy + 1.0 < m.y || fy > m.y + m.h || m.w < 2.0 || m.h < 2.0 { continue }
+        stare(art, e, m, s, y, w, mut row)
+    }
+    for d in s.stains { splat(art, d, s.px, fy + 0.5, w, mut row) }
+    for d in s.drops { fling(art, d, fy + 0.5, w, mut row) }
+}
+
+/// One spot of a picture, blended from the four pixels around it, each from 0 to 1.
+@derive(Copy)
+struct Tap { r: f32, g: f32, b: f32, a: f32 }
+
+@inline(always)
+fn tap(dots: [u8], sw: u64, x: f32, y: f32) -> Tap {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let a = (iy * sw + ix) * 4
+    let b = a + sw * 4
+    let ka = (1.0 - fx) * (1.0 - fy) * 0.0039216
+    let kb = fx * (1.0 - fy) * 0.0039216
+    let kc = (1.0 - fx) * fy * 0.0039216
+    let kd = fx * fy * 0.0039216
+    let p = dots[a..a + 8]
+    let q = dots[b..b + 8]
+    Tap {
+        r: p[0].to_f32() * ka + p[4].to_f32() * kb + q[0].to_f32() * kc + q[4].to_f32() * kd
+        g: p[1].to_f32() * ka + p[5].to_f32() * kb + q[1].to_f32() * kc + q[5].to_f32() * kd
+        b: p[2].to_f32() * ka + p[6].to_f32() * kb + q[2].to_f32() * kc + q[6].to_f32() * kd
+        a: p[3].to_f32() * ka + p[7].to_f32() * kb + q[3].to_f32() * kc + q[7].to_f32() * kd
+    }
+}
+
+/// Which of the three sizes to draw from, for something shown at `scale` times its full size.
+@inline(always) fn copy_for(scale: f32) -> u64 { if scale > 0.62 { 0 } else if scale > 0.31 { 1 } else { 2 } }
+@inline(always) fn shrink(copy: u64) -> f32 { if copy == 0 { 1.0 } else if copy == 1 { 0.5 } else { 0.25 } }
+
+/// Lays one spot of frame `at` of a strip of square sprites. `a` and `b` go from -1 to 1 across the frame.
+@inline(always)
+fn stamp(sheet: Sheet, side: f32, at: f32, a: f32, b: f32, k: f32, mut row: [u8], x: u64) {
+    if a.abs() >= 1.0 || b.abs() >= 1.0 { return }
+    let u = at * side + lo(hi((a * 0.5 + 0.5) * side - 0.5, 0.0), side - 1.02)
+    let v = lo(hi((b * 0.5 + 0.5) * side - 0.5, 0.0), side - 1.02)
+    let t = tap(sheet.dots.view_of(), sheet.w, u, v)
+    if t.a < 0.004 { return }
+    let e = k / t.a
+    lay(mut row, x * 4, ink(t.r * t.r * e, t.g * t.g * e, t.b * t.b * e), t.a * k)
+}
+
+/// Draws one line of blood that has hit the glass and is running down it.
+fn splat(art: Art, d: Stain, px: f32, fy: f32, w: u64, mut row: [u8]) {
+    if art.splats.is_empty() || art.splats[0].w == 0 { return }
+    let dy = fy - d.y
+    let big = d.r * 2.5
+    if dy < 0.0 - big || dy > hi(big, d.run + d.r) { return }
+    let k = unit(d.life * 1.2) * 0.97
+    let copy = copy_for(big / 128.0)
+    let at = (d.seed % 8).to_f32()
+    let flip: f32 = if d.seed / 8 % 2 == 0 { 1.0 } else { -1.0 }
+    if dy > 0.0 && d.run > 2.0 * px && !art.runs.is_empty() { trickle(art, d, px, dy, k, w, mut row) }
+    if dy >= big { return }
+    let x0 = hi(d.x - big, 0.0).to_u64()
+    let x1 = std.num.min(hi(d.x + big + 1.0, 0.0).to_u64(), w)
+    for x in x0..x1 { stamp(art.splats[copy], 256.0 * shrink(copy), at, (x.to_f32() + 0.5 - d.x) / big * flip, dy / big, k, mut row, x) }
+}
+
+/// The run below a stain, borrowed from the drips along the top edge.
+fn trickle(art: Art, d: Stain, px: f32, dy: f32, k: f32, w: u64, mut row: [u8]) {
+    let best = art.runs[0]
+    let want = 3.0 + chance(d.seed, 3, 90) * 3.5
+    for r in art.runs { if r.len > 50.0 && (r.r - want).abs() < (best.r - want).abs() { best = r } }
+    // From points on the strip to pixels here.
+    let scale = lo(d.r * 0.16 / best.r, px * 1.1)
+    let len = d.run / scale
+    let y = 8.0 + dy / scale
+    if y > len + 8.0 + best.r + 2.0 { return }
+    let v = drawn_out(y, best, len + 8.0)
+    let reach = (best.r * 1.4 + 1.0) * scale
+    let x0 = hi(d.x - reach, 0.0).to_u64()
+    let x1 = std.num.min(hi(d.x + reach + 1.0, 0.0).to_u64(), w)
+    let sheet = art.drips
+    let sy = lo(hi(v * 2.0 - 0.5, 0.0), sheet.h.to_f32() - 2.0)
+    for x in x0..x1 {
+        let u = best.x + (x.to_f32() + 0.5 - d.x) / scale
+        let t = tap(sheet.dots.view_of(), sheet.w, lo(hi(u * 2.0 - 0.5, 0.0), sheet.w.to_f32() - 2.0), sy)
+        let a = t.a * k
+        if a > 0.004 { lay(mut row, x * 4, ink(t.r * t.r * a, t.g * t.g * a, t.b * t.b * a), a) }
+    }
+}
+
+/// Draws one line of a drop or a scrap of meat in the air, turned the way it flies.
+fn fling(art: Art, d: Drop, fy: f32, w: u64, mut row: [u8]) {
+    if art.gobs.is_empty() || art.gobs[0].w == 0 { return }
+    let dy = fy - d.y
+    let r = d.r * lo(d.life * 2.5, 1.0) * 1.9
+    let speed = hi((d.vx * d.vx + d.vy * d.vy).sqrt(), 1.0)
+    let long = if d.chunk { 1.0 } else { 1.0 + lo(speed / 500.0, 1.3) }
+    let far = r * long * 1.42
+    if dy.abs() > far || r < 0.8 { return }
+    let ux = d.vx / speed
+    let uy = d.vy / speed
+    let copy = copy_for(r / 48.0)
+    let at = ((d.r * 977.0).to_u64() % 12 + (if d.chunk { 12 } else { 0 })).to_f32()
+    let x0 = hi(d.x - far, 0.0).to_u64()
+    let x1 = std.num.min(hi(d.x + far + 1.0, 0.0).to_u64(), w)
+    for x in x0..x1 {
+        let dx = x.to_f32() + 0.5 - d.x
+        stamp(art.gobs[copy], 96.0 * shrink(copy), at, (dx * ux + dy * uy) / (r * long), (dy * ux - dx * uy) / r, 1.0, mut row, x)
+    }
+}
+
+/// The strip of drips has this much sheet at the top, in points, which keeps its shape.
+const NECK: f32 = 9.0
+/// So does the heavy end of each run.
+@inline(always) fn bead(r: Drip) -> f32 { r.r * 4.2 + 3.0 }
+
+/// Where to look in the picture of a run for the spot `y` points down it, when the run is drawn `len` long.
+@inline(always)
+fn drawn_out(y: f32, r: Drip, len: f32) -> f32 {
+    let tail = bead(r)
+    if y <= NECK || r.len <= NECK + tail { return y }
+    if y >= len - tail { return y + r.len - len }
+    NECK + (y - NECK) * (r.len - tail - NECK) / hi(len - tail - NECK, 0.5)
+}
+
+/// Where the runs are for a window `w` points wide. `flow` goes from 0 to 1 and lengthens them, but never into `clear`,
+/// the stretches with text, given as start, end and the depth allowed there. Lengths go down to the middle of the bead.
+pub fn lengths(runs: Vec<Drip>, w: f32, flow: f32, clear: [(f32, f32, f32)]) -> Vec<Drip> {
+    let out: Vec<Drip> = []
+    let round: f32 = 0.0
+    while round < w && !runs.is_empty() {
+        for r in runs {
+            let x = r.x + round
+            let len = r.len * (0.26 + 0.74 * flow)
+            for c in clear { if x + r.r * 2.0 > c.0 && x - r.r * 2.0 < c.1 { len = lo(len, c.2 - r.r) } }
+            if x < w + 10.0 { out.push(Drip { x, r: r.r, len: hi(len, lo(r.len, NECK + bead(r) + 1.0)) }) }
+        }
+        round += STRIP
+    }
+    out
+}
+
+/// How wide the picture of the drips is, in points.
+const STRIP: f32 = 1800.0
+
+/// Blood hanging from the top edge, on a clear background. `w` is in pixels.
+pub fn draw_drips(art: Art, runs: Vec<Drip>, w: u64, px: f32, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    if art.drips.w == 0 { return }
+    std.tasks.par_for_chunks_mut<u8>(mut out, w * 4 * 8, |band: u64, mut part: [u8]| -> () {
+        let n = part.len() / (w * 4)
+        for i in 0..n { drip_line(art, runs, ((band * 8 + i).to_f32() + 0.5) / px, w, px, mut part[i * w * 4..(i + 1) * w * 4]) }
+    })
+}
+
+fn drip_line(art: Art, runs: Vec<Drip>, y: f32, w: u64, px: f32, mut row: [u8]) {
+    let sheet = art.drips
+    let at: u64 = 0
+    let n = runs.len()
+    for x in 0..w {
+        let fx = (x.to_f32() + 0.5) / px
+        // The nearest run decides how this column is stretched.
+        while at + 1 < n && (runs[at + 1].x - fx).abs() < (runs[at].x - fx).abs() { at += 1 }
+        let v = if n > 0 { drawn_out(y, Drip { x: 0.0, r: runs[at].r, len: art.runs[at % art.runs.len()].len }, runs[at].len) } else { y }
+        let u = fx % STRIP
+        let t = tap(sheet.dots.view_of(), sheet.w, lo(hi(u * 2.0 - 0.5, 0.0), sheet.w.to_f32() - 2.0), lo(hi(v * 2.0 - 0.5, 0.0), sheet.h.to_f32() - 2.0))
+        row[x * 4] = byte(t.b)
+        row[x * 4 + 1] = byte(t.g)
+        row[x * 4 + 2] = byte(t.r)
+        row[x * 4 + 3] = byte(t.a)
+    }
+}
+
+/// Stretches a whole picture over `w` by `h` pixels, on a clear background.
+pub fn draw_whole(sheet: Sheet, w: u64, h: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    if sheet.w == 0 { return }
+    let kx = sheet.w.to_f32() / w.to_f32()
+    let ky = sheet.h.to_f32() / h.to_f32()
+    // Shrinking averages several spots for each pixel, or thin streaks turn into dashes.
+    let nx = std.num.max(kx.ceil().to_u64(), 1)
+    let ny = std.num.max(ky.ceil().to_u64(), 1)
+    let part = 1.0 / (nx * ny).to_f32()
+    std.tasks.par_for_chunks_mut<u8>(mut out, w * 4, |y: u64, mut row: [u8]| -> () {
+        for x in 0..w {
+            let b: f32 = 0.0
+            let g: f32 = 0.0
+            let r: f32 = 0.0
+            let a: f32 = 0.0
+            for j in 0..ny {
+                let v = lo(hi((y.to_f32() + (j.to_f32() + 0.5) / ny.to_f32()) * ky - 0.5, 0.0), sheet.h.to_f32() - 2.0)
+                for i in 0..nx {
+                    let u = lo(hi((x.to_f32() + (i.to_f32() + 0.5) / nx.to_f32()) * kx - 0.5, 0.0), sheet.w.to_f32() - 2.0)
+                    let t = tap(sheet.dots.view_of(), sheet.w, u, v)
+                    b += t.b
+                    g += t.g
+                    r += t.r
+                    a += t.a
+                }
+            }
+            row[x * 4] = byte(b * part)
+            row[x * 4 + 1] = byte(g * part)
+            row[x * 4 + 2] = byte(r * part)
+            row[x * 4 + 3] = byte(a * part)
+        }
+    })
+}

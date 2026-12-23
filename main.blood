@@ -1,0 +1,55 @@
+/// Entry point. `list [FOLDER]` prints what a scan finds and changes nothing.
+namespace bloodlet
+
+fn list(e: Engine) needs { std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    e.scan()?
+    let t = std.perf.now_ns()
+    e.check_all()
+    let ms = (std.perf.now_ns() - t) / 1000000
+    let out = e.board.with { mut b =>
+        let sums = totals(b.items)
+        let s = ""
+        for i in 0..b.items.len() {
+            if !b.items[i].checked || b.items[i].dropped { continue }
+            s.push("${size_text(sums[i])}\t${b.items[i].kind}\t${b.items[i].what}\t${b.items[i].lock}\t${b.items[i].note}\t${b.items[i].branch}\t${b.items[i].path}\n")
+        }
+        s.push("${b.files} files in ${b.dirs} folders, ${b.items.len()} found, ${b.unreadable} unreadable, scan ${b.scan_ms} ms, checks ${ms} ms\n")
+        s
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Sizes the way Finder shows them.
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "${n} B" }
+    if n < 1000000 { return "${n / 1000} KB" }
+    if n < 1000000000 { return "${n / 1000000} MB" }
+    let tenths = n / 100000000
+    if tenths >= 1000 { "${tenths / 10} GB" } else { "${tenths / 10}.${tenths % 10} GB" }
+}
+
+const HELP: str = "bloodlet [FOLDER]            open the window, scanning FOLDER or your home folder
+bloodlet list [FOLDER]       print what a scan finds, and change nothing
+"
+
+fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    provide { ui.WindowHost, std.os.Libc, walk.DarwinBulkSys, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let home = std.sys.Fs.resolve(std.sys.home_dir() ?? "") ?? ""
+        let at = home.clone()
+        let listing = false
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "list" && i == 0 { listing = true }
+            else if args[i].starts_with("-") { std.sys.Stdio.eprintln(HELP); return 2u8 }
+            else { at = args[i].clone() }
+            i += 1
+        }
+        let root = std.sys.Fs.resolve(at) ?? ""
+        if root == "" { std.sys.Stdio.eprintln("bloodlet: no such folder"); return 2u8 }
+        let e = Engine.new(home, root, 10)
+        let code: u8 = if listing { try { list(e)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 } } else { run_window(e) }
+        Engine.close(move e)
+        code
+    }
+}
