@@ -9,3 +9,4 @@ for k in muscle fat gut rot scab; do
 done
 $P eye.py lids 128; $P eye.py balls 72; $P drip.py drips title smear splats gobs
 $P export.py ../art
+$P icon.py && cp out/icon.png ../icon/bloodlet.png; $P dmg.py ../icon

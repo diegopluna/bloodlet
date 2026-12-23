@@ -140,8 +140,10 @@ pub fn Art.open(dir: str) -> Art needs { std.sys.Fs, std.tasks.Tasks } {
     a
 }
 
-/// The folder the pictures are in, beside the program itself.
-pub fn art_folder() -> str needs { std.os.Libc } {
+/// The folder the pictures are in: beside the program itself, or in the Mac app's resources.
+pub fn art_folder() -> str needs { std.os.Libc, std.sys.Fs } {
     let me = try { std.os.self_path()? } catch { std.os.Errno { .. } => "" }
-    std.path.join(std.path.parent(me) ?? ".", "art")
+    let here = std.path.parent(me) ?? "."
+    let packed = std.path.normalize(std.path.join(here, "../Resources/art"))
+    if std.sys.Fs.exists(packed) ?? false { packed } else { std.path.join(here, "art") }
 }

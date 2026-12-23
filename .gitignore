@@ -11,3 +11,4 @@ render/out/
 dist/
 window.log
 window.png
+__pycache__/

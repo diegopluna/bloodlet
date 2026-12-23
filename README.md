@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" align="right" alt="Bloodlet's icon: a bloodshot amber eye in raw flesh, blood running down over it">
+
 # Bloodlet
 
 Finds the disk space your projects no longer need and deletes it when you say so. For macOS and Linux, written in
@@ -9,23 +11,67 @@ Finds the disk space your projects no longer need and deletes it when you say so
 
 ## Install
 
-Download the file for your computer from [Releases](https://github.com/diegopluna/bloodlet/releases), then:
+On macOS or Linux, paste this into a terminal:
 
 ```
-tar -xzf bloodlet-*.tar.gz
-xattr -dr com.apple.quarantine bloodlet-*/    # macOS only: the builds aren't signed
-cd bloodlet-*/
-./bloodlet                 # scan your home folder
-./bloodlet ~/code          # scan one folder
-./bloodlet list ~/code     # print what it finds, change nothing
+curl -fsSL https://raw.githubusercontent.com/diegopluna/bloodlet/main/install.sh | sh
 ```
 
-- **macOS**: Apple silicon, macOS 15 or newer.
-- **Linux**: x86-64 or arm64, with glibc 2.38 or newer (Ubuntu 24.04, Debian 13). It needs git, a Vulkan driver and the usual
-  desktop libraries (Wayland, XCB, xkbcommon, Fontconfig, FreeType, HarfBuzz). Some Wayland desktops, GNOME among them,
-  show it without a title bar. Start it with `WAYLAND_DISPLAY= ./bloodlet` to get one.
+It downloads the latest release, checks it and installs it for you, without asking for a password. Run it again to update.
+You can read [the script](install.sh) first.
 
-Keep the `art` folder beside the program, and `lib` too on Linux. Without `art` it still works, with plain blocks.
+### macOS
+
+You need a Mac with Apple silicon and macOS 15 or newer. The command puts Bloodlet in your Applications folder, ready to
+open.
+
+To install it by hand instead:
+
+1. Download the `.dmg` from [the latest release](https://github.com/diegopluna/bloodlet/releases/latest) and open it.
+2. Drag Bloodlet onto Applications.
+3. Open Bloodlet. macOS says it was **not opened**, because it isn't signed with a paid Apple developer account.
+   Click **Done**, not Move to Trash.
+4. Open **System Settings › Privacy & Security**, scroll down to the message about Bloodlet and click **Open Anyway**.
+   The button is there for about an hour after step 3.
+5. Confirm. From then on it opens normally.
+
+If you'd rather skip steps 3 to 5, run `xattr -dr com.apple.quarantine /Applications/Bloodlet.app` after step 2.
+
+macOS may ask whether Bloodlet can look in Desktop, Documents and Downloads. If you say no, it leaves those folders out.
+
+### Linux
+
+You need x86-64 or arm64 with glibc 2.38 or newer (Ubuntu 24.04, Debian 13), git, a Vulkan driver and the usual desktop
+libraries (Wayland, XCB, xkbcommon, Fontconfig, FreeType, HarfBuzz). The command puts Bloodlet in `~/.local/share/bloodlet`
+and in your app menu.
+
+To run it without installing, unpack the `.tar.gz` from [the latest release](https://github.com/diegopluna/bloodlet/releases/latest)
+and start `./bloodlet` inside. Keep the `lib` and `art` folders beside it.
+
+Some Wayland desktops, GNOME among them, show it without a title bar. Start it with `WAYLAND_DISPLAY= bloodlet` to get one.
+
+### In a terminal
+
+The install command also adds `bloodlet` to `~/.local/bin`:
+
+```
+bloodlet                 # scan your home folder
+bloodlet ~/code          # scan one folder
+bloodlet list ~/code     # print what it finds, change nothing
+```
+
+If your shell can't find it, that folder isn't in your `PATH`. On a Mac, this adds it for new terminal windows:
+
+```
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
+```
+
+### Uninstall
+
+Bloodlet keeps no settings or other files.
+
+- **macOS**: move Bloodlet from Applications to the Trash, then run `rm ~/.local/bin/bloodlet` if you used the command.
+- **Linux**: `rm -r ~/.local/share/bloodlet ~/.local/share/applications/bloodlet.desktop ~/.local/bin/bloodlet`
 
 ## The window
 
@@ -48,7 +94,8 @@ rendered dry and full of blood, along with its height and slope. Blood then puts
 - `pulse.blood` makes it beat, squirm and breathe
 - `eye.blood` picks the right eyeball and lids for each eye
 
-To render them again, use Python 3.11 with `bpy`, `numpy`, `scipy`, `scikit-image` and `pillow`, then run `render/all.sh`.
+To render them again, use Python 3.11 with `bpy`, `numpy`, `scipy`, `scikit-image` and `pillow`, then run `render/all.sh`. It also
+renders the icon and the background of the Mac disk image.
 
 ## What it finds
 
@@ -100,7 +147,10 @@ works around [a Blood bug](https://github.com/anomalyco/blood/issues/229).
 
 `blood test` includes a run against real git repositories in a temporary folder, where it deletes for real.
 
+`tools/package.sh` packs the result into `dist`: a disk image with the app on macOS, a `.tar.gz` on Linux. macOS needs
+[uv](https://docs.astral.sh/uv/) or `dmgbuild` for that.
+
 ## Releasing
 
-Set the version in `package.blood`, then push a tag that matches it, such as `v0.1.0`. GitHub tests and packs all three
-builds and publishes them, unsigned.
+Set the version in `package.blood`, then push a tag that matches it, such as `v0.2.0`. GitHub tests, packs and installs all
+three builds, then publishes them. They have no developer signature.

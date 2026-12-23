@@ -1,4 +1,4 @@
-# Tests and packs every push. A tag such as v0.1.0 also publishes a release. Nothing is signed.
+# Tests and packs every push. A tag such as v0.1.0 also publishes a release. Nothing has a developer signature.
 name: Build
 
 on:
@@ -49,13 +49,15 @@ jobs:
       - run: blood test
       - run: blood build bloodlet.main -o bloodlet
       - name: Pack
-        run: tools/package.sh
-      - name: Try the packed program
         run: |
-          dir=$(mktemp -d)
-          tar -xzf dist/*.tar.gz -C "$dir"
-          cd "$dir"/bloodlet-*
-          ./bloodlet list "$GITHUB_WORKSPACE"
+          if [ "$RUNNER_OS" = macOS ]; then pipx install dmgbuild==1.6.5; fi
+          tools/package.sh
+      - name: Install the packed program and try it
+        run: |
+          (cd dist && for f in *; do if [ -f "$f" ]; then shasum -a 256 "$f"; fi; done > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS.txt)
+          BLOODLET_FROM="file://$PWD/dist" sh install.sh
+          BLOODLET_FROM="file://$PWD/dist" sh install.sh
+          ~/.local/bin/bloodlet list "$GITHUB_WORKSPACE"
       - name: Open its window
         if: runner.os == 'Linux'
         run: tools/try-window.sh dist/bloodlet-*/bloodlet window.png
@@ -67,7 +69,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: bloodlet-${{ matrix.name }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.dmg
+            dist/*.tar.gz
           if-no-files-found: error
 
   release:
@@ -88,5 +92,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          sha256sum -- *.tar.gz > SHA256SUMS.txt
+          sha256sum -- *.dmg *.tar.gz > SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" ./* --verify-tag --generate-notes --notes-file ../tools/release-notes.md

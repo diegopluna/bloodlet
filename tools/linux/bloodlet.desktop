@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodlet
+Comment=Find and delete the disk space your projects no longer need
+Exec=bloodlet
+Icon=bloodlet
+Terminal=false
+Categories=Development;System;
+StartupWMClass=bloodlet
