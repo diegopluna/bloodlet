@@ -1,6 +1,6 @@
 Package {
     name: "bloodlet"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bloodlet.main"
     // No C code of its own; this admits the C library calls the scanner makes.
     ffi: Ffi {}

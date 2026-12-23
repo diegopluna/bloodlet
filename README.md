@@ -154,3 +154,7 @@ works around [a Blood bug](https://github.com/anomalyco/blood/issues/229).
 
 Set the version in `package.blood`, then push a tag that matches it, such as `v0.2.0`. GitHub tests, packs and installs all
 three builds, then publishes them. They have no developer signature.
+
+## Licence
+
+[MIT](LICENSE), for the code and the art. The downloads also carry the licences of what they include, in `licenses`.

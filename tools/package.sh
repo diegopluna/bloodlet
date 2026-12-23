@@ -11,6 +11,7 @@ blood_home=${BLOOD_HOME:-$HOME/.blood}/default
 fill() {
   mkdir -p "$1/licenses"
   cp -R art "$1/art"
+  cp LICENSE "$1/licenses/bloodlet.txt"
   cp "$blood_home/LICENSE" "$1/licenses/blood.txt"
   cp "$blood_home/THIRD-PARTY-NOTICES.md" "$1/licenses/blood-third-party.md"
 }
