@@ -56,9 +56,17 @@ jobs:
           tar -xzf dist/*.tar.gz -C "$dir"
           cd "$dir"/bloodlet-*
           ./bloodlet list "$GITHUB_WORKSPACE"
+      - name: Open its window
+        if: runner.os == 'Linux'
+        run: tools/try-window.sh dist/bloodlet-*/bloodlet window.png
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux' && !cancelled()
+        with:
+          name: window-${{ matrix.name }}
+          path: window.png
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
+          name: bloodlet-${{ matrix.name }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -73,6 +81,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: 'bloodlet-*'
           merge-multiple: true
       - name: Publish
         env:
